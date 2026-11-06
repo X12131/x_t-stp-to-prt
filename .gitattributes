@@ -1,0 +1,16 @@
+# ============================================================
+# NX 图纸转换工具 —— 换行 / 编码保护
+# ============================================================
+# .bat 是 GBK(ANSI 936) 编码 + CRLF。若 git 把它当普通文本做
+# CRLF<->LF 转换或按 UTF-8 猜测编码，中文会变乱码，cmd.exe
+# 直接跑不起来。-text = 完全按字节存取，禁止任何转换。
+*.bat -text
+*.vbs -text
+*.txt -text
+*.log -text
+
+# Python / Markdown / 配置文件统一 UTF-8 + LF
+*.py  text eol=lf
+*.md  text eol=lf
+.gitignore     text eol=lf
+.gitattributes text eol=lf

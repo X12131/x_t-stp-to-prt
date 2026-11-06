@@ -1,0 +1,710 @@
+# -*- coding: utf-8 -*-
+"""
+x_t_to_prt.py —— 模架 3D 外部转换（NX 10.0 基准 · 支持批量）
+=============================================================
+用途：供应商发来的 3D（.x_t / .step / .stp），一键转成 prt，
+      替代"新建prt → 导入 → 改名"的手工流程。
+
+★ 为什么用 NX10 跑
+  NX 的 .prt 只向下兼容、不向上兼容：高版本存的 prt，低版本打不开。
+  · NX2306 转出的 prt → 只有 NX2306 及以上能开
+  · NX10   转出的 prt → NX10 / NX11 / NX12 / NX2306 都能开  ★本脚本
+
+用法（NX10 的 run_journal 在 **UGII\\** 下，不是 NXBIN\\）：
+    run_journal.exe x_t_to_prt.py -args "X:\\图纸\\MOLD-A01"                    ← 目录=批量转里面全部 3D（文件本名）
+    run_journal.exe x_t_to_prt.py -args "X:\\xxx\\模架.x_t" MOLD-A01            ← 单文件，指定模号名
+    run_journal.exe x_t_to_prt.py -args "X:\\xxx\\模架.x_t" -n self          ← 单文件，用文件本名
+    run_journal.exe x_t_to_prt.py -args "E:\\a.x_t" "E:\\b.stp"              ← 多个文件一起转（bat 多拖）
+    run_journal.exe x_t_to_prt.py -args "X:\\图纸\\MOLD-A01" -o "X:\\输出"      ← 批量 + 集中输出目录
+
+参数：
+  源（可多个）：文件 → 只转它；目录 → 递归找全部 3D 批量转
+  -n <名字|self>：省略 → 单文件=模号(目录名)、批量=文件本名；self/本名 → 文件本名；
+                  其他值 → 单文件=该名字、批量="名字_文件本名" 前缀
+  -o <输出目录>：省略 = 输出在各源文件旁边；批量可集中到一个目录
+  ⚠️ run_journal 会丢掉空字符串参数，占位空参不可用，指定名字/目录必须用 -n/-o
+
+逻辑：
+  1. x_t  → 新建 prt（毫米）+ ufs.Ps.ImportData + 保存
+     step → 直接 OpenBaseDisplay 打开 + SaveAs
+     ★ step 特例（2026-10-29 实测）：多 PRODUCT 的 STEP（TopSolid / 部分 CATIA
+       导出）会让 NX 把每个 PRODUCT 拆成一个独立 part 写盘，一次刷出上百个 prt，
+       而根 part 自己实体为 0。脚本会自动遍历组件树收集实体 → 合并成单个 prt。
+  2. ★ 隔离转换：STEP 源一律先复制到 %TEMP%\\xt2prt\\job_<时间戳>_<序号>\\ 再打开，
+     转完整个目录删掉 —— NX 拆出来的组件 prt / 日志全留在临时目录，用户目录干净
+  3. 非 ASCII 路径兜底：UF 函数吃 char* → 同样走 ASCII 临时目录，转完搬回
+  4. 同名输出已存在 → 默认把旧版归档到 <目录>\\_旧版本\\<时间戳>\\（不覆盖、不堆积）
+  5. 日志双份：out/xt_to_prt_log.txt(utf-8 留档) + xt_to_prt_log_console.txt(gbk 给 bat 回显)
+
+清理模式（不启动 NX，只搬文件）：
+  -cleanstep  NX 从 STEP 拆出来的数字名组件 prt（1.prt/2.prt/…/Assem1.prt）
+              归档到 <目录>\\_旧版本\\STEP组件_<时间戳>\\；真实模号 prt 一律不动
+  -cleanup    历史时间戳 prt（名称_143201.prt）归档到 <目录>\\_旧版本\\<时间戳>\\
+
+⚠️ NX10 实测环境（本机验证✓）
+  · Journal Python = 3.3.2 (64bit)：无 f-string / glob(recursive=) / subprocess.run
+  · sys.argv 不含脚本名与 -args 开关（脚本对两种行为都兼容）
+  · ufs.Ps.ImportData ✓ Parts.NewDisplay ✓ Parts.OpenBaseDisplay ✓（返回 (part, status) 元组）
+  · ★ 多 PRODUCT STEP 实测：133 PRODUCT / 132 实体 → 根 part 实体 0，
+    ComponentAssembly.RootComponent 可用，但它自己没有 GetChildren；
+    组件对象上才有 GetChildren()，Prototype 属性可取回 part。
+    合并通道 ufs.Ps.ExportData(bodyTags, x_t) + ImportData 实测把 132 个实体并成 1 个 prt。
+  · ⚠️ 包围盒必须在 close_all() 之前算：part 一关，body Tag 全失效，bbox_of 会静默返回 None
+"""
+import sys
+import os
+import io
+import re
+import time
+import shutil
+import tempfile
+import traceback
+
+# ⚠️ 项目铁律：stdout 重包装必须幂等，否则被 import 时会崩 closed file
+if getattr(sys.stdout, "encoding", None) and sys.stdout.encoding.lower() not in ("utf-8", "utf8"):
+    try:
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+# ---------------------------------------------------------------- 参数解析
+# ⚠️ NX10 的 sys.argv 不含脚本名与 -args；NX2306 会带脚本名。两头兼容：
+ARGS = list(sys.argv)
+if ARGS and str(ARGS[0]).lower().endswith(".py"):
+    ARGS = ARGS[1:]
+if ARGS and ARGS[0] == "-args":
+    ARGS = ARGS[1:]
+
+# ⚠️⚠️ run_journal 会把【空字符串参数】直接丢掉（实测），所以"占位空名"不可用。
+#     指定名字/输出目录必须用旗标：-n <名字|self>   -o <输出目录>
+#     位置参数规则：存在的路径 → 源（可多个）；非路径参数 → 依次当作 输出名/输出目录（兼容旧用法）
+NAME_OPT = None
+OUTDIR_OPT = None
+LIST_OPT = None
+# ★ 同名输出的处理策略（2026-10-28 新增）
+#   archive(默认)：旧文件移到 <目录>\_旧版本\<时间戳>\ → 工作目录只留最新一个同名 prt
+#   keep  (-keep)  ：旧文件留着，新文件用 名称_时分秒.prt（老行为）
+#   purge (-purge) ：旧文件直接删掉再写（不留历史）
+OVERWRITE_MODE = "archive"
+CLEANUP_ONLY = False
+CLEANUP_STEP = False
+_pos = []
+_i = 0
+while _i < len(ARGS):
+    a = ARGS[_i]
+    if a == "-n" and _i + 1 < len(ARGS):
+        NAME_OPT = ARGS[_i + 1]
+        _i += 2
+    elif a == "-o" and _i + 1 < len(ARGS):
+        OUTDIR_OPT = ARGS[_i + 1]
+        _i += 2
+    elif a == "-list" and _i + 1 < len(ARGS):
+        # ★ 列表模式：源路径从文件读，绕开 cmd.exe 的 ANSI 命令行限制
+        LIST_OPT = ARGS[_i + 1]
+        _i += 2
+    elif a in ("-keep", "-keepold"):
+        OVERWRITE_MODE = "keep"
+        _i += 1
+    elif a in ("-purge", "-overwrite"):
+        OVERWRITE_MODE = "purge"
+        _i += 1
+    elif a in ("-cleanup", "-clean"):
+        CLEANUP_ONLY = True
+        _i += 1
+    elif a in ("-cleanstep", "-stepclean"):
+        # ★ 清理 NX 从多 PRODUCT STEP 拆出来的数字名组件 prt（1.prt / Assem1.prt …）
+        CLEANUP_STEP = True
+        _i += 1
+    else:
+        _pos.append(a)
+        _i += 1
+
+SOURCES = []
+EXTRAS = []
+for a in _pos:
+    if os.path.exists(a):
+        SOURCES.append(a)
+    else:
+        EXTRAS.append(a)
+if not SOURCES and os.environ.get("XT2PRT_SOURCE"):
+    SOURCES.append(os.environ["XT2PRT_SOURCE"])
+
+NAME = NAME_OPT if NAME_OPT is not None else (EXTRAS[0] if EXTRAS else os.environ.get("XT2PRT_NAME", ""))
+OUTDIR_ARG = OUTDIR_OPT if OUTDIR_OPT is not None else (EXTRAS[1] if len(EXTRAS) > 1 else os.environ.get("XT2PRT_OUTDIR", ""))
+
+# ---------------------------------------------------------------- 日志（双份落盘）
+try:
+    _HERE = os.path.dirname(os.path.abspath(__file__))
+except NameError:
+    _HERE = os.getcwd()
+_LOGDIR = os.path.join(_HERE, "out")
+if not os.path.isdir(_LOGDIR):
+    os.makedirs(_LOGDIR)
+LOG = os.path.join(_LOGDIR, "xt_to_prt_log.txt")
+
+_buf = []
+
+
+def w(x):
+    """整段重写落盘（⚠️ 不能用 "a" 追加，否则每行重复 N 次）。
+    utf-8 版留档；gbk 版给 bat 的 type 回显（GBK 控制台直接 type utf-8 会乱码）。"""
+    _buf.append(str(x))
+    for enc, path in (("utf-8", LOG),
+                      ("gbk", os.path.splitext(LOG)[0] + "_console.txt")):
+        try:
+            f = open(path, "w", encoding=enc, errors="replace")
+            f.write("\n".join(_buf[-600:]) + "\n")
+            f.close()
+        except Exception:
+            pass
+
+
+def fail(reason):
+    w("!! %s" % reason)
+    w("DONE(FAIL)")
+    sys.exit(1)
+
+
+# ---------------------------------------------------------------- 列表模式（-list）
+# ⚠️ 为什么需要它：拖到 .bat 时，Explorer 把路径交给 cmd.exe，cmd.exe 按当前代码页
+#    (936 GBK) 转换命令行 —— **GBK 里没有泰文等字符**，路径在进 bat 之前就被打烂，
+#    bat 里的路径既不存在又有空格 → 被当成"输出名"而不是源 → 报"缺少输入参数"。
+#    解决：VBS 启动器（Unicode 安全）把原始路径写进列表文件，这里再读回来。
+def read_path_list(path):
+    """读列表文件：每行一个源路径。自动判别 UTF-16(BOM) / UTF-8 / GBK。"""
+    raw = b""
+    try:
+        f = open(path, "rb")
+        raw = f.read()
+        f.close()
+    except Exception as e:
+        w("  !! 列表文件读不到: %s" % str(e)[:160])
+        return []
+    text = None
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        cands = ("utf-16", "utf-8-sig", "gbk")
+    else:
+        cands = ("utf-8-sig", "utf-8", "gbk", "utf-16")
+    for enc in cands:
+        try:
+            text = raw.decode(enc)
+            break
+        except Exception:
+            pass
+    if text is None:
+        text = raw.decode("utf-8", "replace")
+    out = []
+    for line in text.splitlines():
+        line = line.strip().strip('"').strip()
+        if line:
+            out.append(line)
+    return out
+
+
+if LIST_OPT:
+    _lst = read_path_list(LIST_OPT)
+    for _p in _lst:
+        SOURCES.append(_p)
+    w("列表模式: %s → 读到 %d 个源" % (LIST_OPT, len(_lst)))
+
+
+# ---------------------------------------------------------------- 整理历史版本（-cleanup）
+def cleanup_stale(dirs):
+    """把 *_时分秒(.序号).prt 这类历史时间戳 prt 归档到各目录的 "_旧版本" 子文件夹。
+    递归处理子目录；_旧版本 目录本身不再进去（避免二次搬运）。
+    ⚠️ 目标目录可能含中文/泰文 → 用 shutil.move（Python 内部走 Unicode API，
+       不像 cmd 那样受代码页限制）"""
+    import re
+    pat = re.compile(r"_\d{6}\d*\.prt$", re.I)   # 匹配 名称_143201.prt / 名称_1432011.prt
+    moved = 0
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        for root, subdirs, files in os.walk(d):
+            subdirs[:] = [x for x in subdirs if x != "_旧版本"]
+            hits = [fn for fn in files if pat.search(fn)]
+            if not hits:
+                continue
+            arch = os.path.join(root, "_旧版本", time.strftime("%Y%m%d_%H%M%S"))
+            try:
+                if not os.path.isdir(arch):
+                    os.makedirs(arch)
+            except Exception:
+                continue
+            for fn in hits:
+                try:
+                    shutil.move(os.path.join(root, fn), os.path.join(arch, fn))
+                    moved += 1
+                except Exception:
+                    pass
+    return moved
+
+
+# ★ STEP 组件残留清理（2026-10-29 新增，-cleanstep）
+#   成因：多 PRODUCT 的 STEP（TopSolid / 部分 CATIA 导出）在 NX 里打开时，
+#   每个 PRODUCT 被拆成一个独立 part 写到源文件旁边，文件名是纯数字
+#   （1.prt / 2.prt / … / 132.prt）加 Assem1.prt。一次能刷出上百个。
+#   新版工具已改为"始终在临时目录转换"，不会再产生这些文件；
+#   这里用于清理历史遗留。
+_STEP_JUNK = re.compile(r"^(?:[0-9]+|Assem[0-9]*)\.prt$", re.I)
+
+
+def cleanup_step_junk(dirs):
+    """把 NX 从 STEP 拆出来的数字名组件 prt / AssemN.prt 归档到 _旧版本\\STEP组件_<时间戳>\\"""
+    moved = 0
+    kept = []
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        hits = []
+        try:
+            for fn in os.listdir(d):
+                if _STEP_JUNK.match(fn):
+                    hits.append(fn)
+        except Exception:
+            continue
+        if not hits:
+            continue
+        arch = os.path.join(d, "_旧版本", "STEP组件_" + time.strftime("%Y%m%d_%H%M%S"))
+        try:
+            if not os.path.isdir(arch):
+                os.makedirs(arch)
+        except Exception:
+            continue
+        for fn in hits:
+            try:
+                shutil.move(os.path.join(d, fn), os.path.join(arch, fn))
+                moved += 1
+            except Exception:
+                pass
+        w("  · %s: 归档 %d 个 STEP 组件 prt" % (d, len(hits)))
+    return moved
+
+
+if CLEANUP_STEP:
+    _n = cleanup_step_junk(SOURCES)
+    w("清理完成：%d 个 STEP 组件 prt 已归档到 <目录>\\_旧版本\\STEP组件_<时间戳>\\" % _n)
+    w("提示：这些是 NX 打开多 PRODUCT STEP 时自动拆出来的，可整目录删除。")
+    w("DONE")
+    sys.exit(0)
+
+
+if CLEANUP_ONLY:
+    _n = cleanup_stale(SOURCES)
+    w("整理完成：归档 %d 个历史版本 prt 到各自的 _旧版本 文件夹" % _n)
+    w("DONE")
+    sys.exit(0)
+
+
+if not SOURCES:
+    w("用法: run_journal.exe x_t_to_prt.py -args <文件|目录> [可多个源] [输出名|self] [输出目录]")
+    fail("缺少输入参数")
+
+# ---------------------------------------------------------------- 工具函数
+def is_ascii(s):
+    try:
+        s.encode("ascii")
+        return True
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return False
+
+
+def has_cjk(s):
+    try:
+        s.encode("ascii")
+        return False
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return True
+
+
+def ascii_stage(path, idx, force=False):
+    """把源文件复制到 %TEMP%\\xt2prt\\<唯一目录>\\ 的纯 ASCII 隔离目录，
+    返回 (路径, 是否临时副本)。
+
+    两种触发情形：
+      1) force=True（STEP 源）：★ 必须隔离。NX 打开多 PRODUCT 的 STEP 时会把每个
+         PRODUCT 写成独立 prt **放在源文件旁边** —— 用户目录瞬间多出上百个 prt。
+         把源复制到临时目录再打开，产物就全落在临时目录，转完整个目录删掉。
+      2) 路径含非 ASCII（中文/泰文）：UF 函数吃 char*，非 ASCII 路径容易出问题。
+
+    ⚠️ 每次转换用独立子目录（时间戳+序号），转完 rmtree 删掉：
+       既能连组件 prt/日志一起清干净，又不会误删别的任务的临时文件。"""
+    need = force or not is_ascii(path)
+    if not need:
+        return path, False
+    stage = os.path.join(tempfile.gettempdir(), "xt2prt",
+                         "job_%d_%d" % (int(time.time()), idx))
+    if not os.path.isdir(stage):
+        os.makedirs(stage)
+    dst = os.path.join(stage, "src%s" % os.path.splitext(path)[1])
+    shutil.copy2(path, dst)
+    # ⚠️ 供应商图纸常带只读属性，copy2 会一起复制 → 暂存副本也只读，
+    #    后面 os.remove / rmtree 清理会 PermissionError；转成可写
+    try:
+        os.chmod(dst, 0o666)
+    except Exception:
+        pass
+    if not is_ascii(path):
+        w("  ⚠️ 源路径含中文/泰文 → 已复制到 ASCII 临时路径")
+    return dst, True
+
+
+def _mm_units():
+    """取毫米单位枚举（NX10 各版本枚举名不一致，逐个试）"""
+    for nm in ("Millimeters", "Millimeter", "MM"):
+        try:
+            return getattr(NXOpen.Part.Units, nm)
+        except Exception:
+            pass
+    raise RuntimeError("Part.Units 里找不到毫米单位")
+
+
+def collect_component_bodies(root_comp, ufs, acc, depth=0, limit=20000):
+    """★ 递归遍历装配组件树，收集每个组件 Prototype part 里的实体 Tag。
+    为什么需要：NX 打开多 PRODUCT 的 STEP（如 TopSolid 导出的 AP203）时，
+    每个 PRODUCT 会被拆成一个独立 part 文件写盘（132 个就是 132 个 prt），
+    而根 part 自己的 Bodies 是空的 —— 实体全在组件 part 里。
+    实测 NX10：ComponentAssembly.RootComponent 可用，但它自己没有 GetChildren；
+    组件对象上才有 GetChildren()，Prototype 属性可取回 part。"""
+    if root_comp is None or depth > 12 or len(acc) >= limit:
+        return
+    # 取 Prototype part 的实体
+    try:
+        proto = getattr(root_comp, "Prototype")
+        if proto is not None:
+            for b in list(proto.Bodies):
+                if len(acc) < limit:
+                    acc.append(b.Tag)
+    except Exception:
+        pass
+    # 递归子组件
+    kids = []
+    try:
+        kids = list(root_comp.GetChildren())
+    except Exception:
+        try:
+            kids = list(ufs.Assem.AskPartOccChildren(root_comp.Tag))
+        except Exception:
+            kids = []
+    for k in kids:
+        collect_component_bodies(k, ufs, acc, depth + 1, limit)
+
+
+def step_component_count(p):
+    """数一下打开 STEP 后组件树里有多少个叶子组件（判断是否被拆成多个 part）"""
+    ca = None
+    try:
+        ca = p.ComponentAssembly
+        root = ca.RootComponent
+    except Exception:
+        return 0
+    acc = []
+    collect_component_bodies(root, ufs, acc)
+    return len(acc)
+
+
+def bbox_of(bodies, ufs):
+    """累计实体包围盒（AskBoundingBox 必须传 body.Tag）"""
+    bb = None
+    for b in bodies:
+        try:
+            bbi = [float(v) for v in ufs.ModlGeneral.AskBoundingBox(b.Tag)]
+            if bb is None:
+                bb = bbi[:]
+            else:
+                for i in range(3):
+                    bb[i] = min(bb[i], bbi[i])
+                    bb[i + 3] = max(bb[i + 3], bbi[i + 3])
+        except Exception:
+            pass
+    return bb
+
+
+def find_3d(where):
+    """递归找 3D 文件，按修改时间倒序。
+    ⚠️ 不能用 glob(recursive=True)——3.5+ 参数，NX10 是 Python 3.3.2"""
+    exts = (".x_t", ".step", ".stp")
+    hits = []
+    for root, dirs, files in os.walk(where):
+        for fn in files:
+            if os.path.splitext(fn)[1].lower() in exts:
+                hits.append(os.path.join(root, fn))
+    hits = sorted(set(hits), key=os.path.getmtime, reverse=True)
+    return hits
+
+
+def guess_name(d):
+    """模号命名：目录名含中文（9.10更新图/5月）→ 向父目录回溯找纯 ASCII 名（MOLD-A01）。
+    ⚠️ 旧逻辑"首字符是数字就用目录名"对"9.10更新图"会取错，勿改回。"""
+    cur = os.path.normpath(d)
+    for _ in range(4):
+        nm = os.path.basename(cur)
+        if nm and not has_cjk(nm):
+            return nm
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    nm = os.path.basename(os.path.normpath(d))
+    if nm and not nm[0].isdigit():
+        nm = os.path.basename(os.path.dirname(os.path.normpath(d)))
+    return nm
+
+
+# ---------------------------------------------------------------- NX 初始化
+t0 = time.time()
+w("")
+w("=" * 62)
+w("==== %s | NX10 基准版（批量）====" % time.strftime("%Y-%m-%d %H:%M:%S"))
+w("源: %s" % SOURCES)
+if NAME:
+    w("输出名参数: %s" % NAME)
+if OUTDIR_ARG:
+    w("输出目录参数: %s" % OUTDIR_ARG)
+
+try:
+    import NXOpen
+    import NXOpen.UF
+except Exception as e:
+    fail("import NXOpen 失败: %s" % str(e)[:200])
+
+s = NXOpen.Session.GetSession()
+ufs = NXOpen.UF.UFSession.GetUFSession()
+
+try:
+    _nxver = s.GetEnvironmentVariableValue("UGII_VERSION")
+except Exception:
+    _nxver = "?"
+w("NX 版本: %s    Python: %s" % (_nxver, sys.version.split()[0]))
+if str(_nxver).lower() not in ("v10", "v11", "v12", "10", "nx10"):
+    w("⚠️ 当前不是 NX10（%s），转出的 prt 低版本打不开！" % _nxver)
+
+
+def close_all():
+    try:
+        s.Parts.CloseAll(NXOpen.BasePart.CloseModified.CloseModified)
+    except Exception:
+        try:
+            ufs.Part.CloseAll()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- 单文件转换
+def convert_one(src, out_name, out_dir, idx):
+    """转单个文件 → True/False。x_t=NewDisplay+ImportData；step=OpenBaseDisplay+SaveAs"""
+    try:
+        ext = os.path.splitext(src)[1].lower()
+        out_prt = os.path.join(out_dir, out_name + ".prt")
+        if os.path.exists(out_prt):
+            # ★ 同名输出策略（2026-10-28 新增，默认 archive）
+            #   archive(默认)：旧版移到 <目录>\_旧版本\<时间戳>\ → 工作目录只留最新一个同名 prt
+            #   keep  (-keep)  ：旧版留着，新文件用 名称_时分秒.prt（老行为）
+            #   purge (-purge) ：旧版直接删掉再写（不留历史）
+            if OVERWRITE_MODE == "keep":
+                out_prt = os.path.join(out_dir, "%s_%s%d.prt"
+                                       % (out_name, time.strftime("%H%M%S"), idx))
+                w("  ⚠️ 已存在同名输出，改为: %s" % os.path.basename(out_prt))
+            elif OVERWRITE_MODE == "purge":
+                try:
+                    os.remove(out_prt)
+                    w("  · 旧版已删除，直接覆盖同名 prt")
+                except Exception as e:
+                    w("  ⚠️ 旧文件删不掉(%s)，改为时间戳命名" % str(e)[:60])
+                    out_prt = os.path.join(out_dir, "%s_%s%d.prt"
+                                           % (out_name, time.strftime("%H%M%S"), idx))
+            else:
+                # archive：同盘 rename，秒级完成；旧版集中到 _旧版本 文件夹，不丢数据
+                arch_dir = os.path.join(out_dir, "_旧版本", time.strftime("%Y%m%d_%H%M%S"))
+                try:
+                    if not os.path.isdir(arch_dir):
+                        os.makedirs(arch_dir)
+                    shutil.move(out_prt, os.path.join(arch_dir, os.path.basename(out_prt)))
+                    w("  · 旧版已归档到: %s" % arch_dir)
+                except Exception as e:
+                    w("  ⚠️ 归档失败(%s)，改为时间戳命名" % str(e)[:60])
+                    out_prt = os.path.join(out_dir, "%s_%s%d.prt"
+                                           % (out_name, time.strftime("%H%M%S"), idx))
+
+        # 输出路径含中文 → 先存 ASCII 临时路径，转完搬回
+        final_prt = out_prt
+        need_move_back = not is_ascii(out_prt)
+        if need_move_back:
+            tmpdir = os.path.join(tempfile.gettempdir(), "xt2prt")
+            if not os.path.isdir(tmpdir):
+                os.makedirs(tmpdir)
+            out_prt = os.path.join(tmpdir, "dst_%d_%d.prt" % (int(time.time()), idx))
+            w("  ⚠️ 输出路径含中文 → 先存 ASCII 临时路径")
+
+        # ★ STEP 用独立子目录隔离，产物和源都在里面，转完整个目录删掉。
+        #   这样既不会污染用户目录，也不会误删 tmp 里其他任务的文件。
+        import_path, staged = ascii_stage(src, idx, force=(ext != ".x_t"))
+        stage_dir = None
+        if staged:
+            stage_dir = os.path.dirname(import_path)
+        bb_cached = None      # ★ STEP 分支在 close_all 前算好包围盒缓存（Tag 失效问题）
+        comp_tags = []
+        try:
+            if ext == ".x_t":
+                units = None
+                for nm in ("Millimeters", "Millimeter", "MM"):
+                    try:
+                        units = getattr(NXOpen.Part.Units, nm)
+                        break
+                    except Exception:
+                        pass
+                if units is None:
+                    raise RuntimeError("Part.Units 里找不到毫米单位")
+                newpart = s.Parts.NewDisplay(out_prt, units)
+                ufs.Ps.ImportData(import_path)          # ★ Parasolid 导入
+                bodies = list(newpart.Bodies)
+                newpart.Save(NXOpen.BasePart.SaveComponents.TrueValue,
+                             NXOpen.BasePart.CloseAfterSave.FalseValue)
+                close_all()
+            else:
+                # ★★ STEP 双路径（2026-10-29 实测新增）
+                #   普通 STEP：根 part 直接带实体 → SaveAs 即可
+                #   多 PRODUCT STEP（TopSolid/部分 CATIA 导出）：NX 把每个 PRODUCT
+                #   拆成独立 part 写盘，根 part 实体为 0，全在组件里 →
+                #   必须遍历组件树收实体，合并成一个 prt，否则用户目录留上百个 prt
+                p, st = s.Parts.OpenBaseDisplay(import_path)
+                if p is None:
+                    raise RuntimeError("OpenBaseDisplay 返回 None（STEP 转换器未装？）")
+                bodies = list(p.Bodies)
+                comp_tags = []
+                if not bodies:
+                    try:
+                        root = p.ComponentAssembly.RootComponent
+                        collect_component_bodies(root, ufs, comp_tags)
+                    except Exception as e:
+                        w("  ⚠️ 组件树遍历失败: %s" % str(e)[:120])
+                    if comp_tags:
+                        w("  · 根 part 无实体，从组件里收到 %d 个实体 → 合并成单个 prt"
+                          % len(comp_tags))
+                if os.path.exists(out_prt):
+                    os.remove(out_prt)
+
+                if comp_tags:
+                    # ⚠️ 顺序铁律：必须在 close_all() 之前导出！
+                    #    close_all 会把组件 part 一起关掉，body Tag 立刻失效
+                    xt_tmp = os.path.join(stage_dir or tempfile.gettempdir(),
+                                          "merge_%d_%d.x_t" % (int(time.time()), idx))
+                    ufs.Ps.ExportData(comp_tags, xt_tmp)
+                    close_all()                       # 此时组件已导出，可安全关闭
+                    newp2 = s.Parts.NewDisplay(out_prt, _mm_units())
+                    ufs.Ps.ImportData(xt_tmp)
+                    bodies = list(newp2.Bodies)
+                    # ★ 包围盒必须在 close_all() 之前算：关掉 part 后 Tag 全部失效，
+                    #   bbox_of 会静默返回 None（踩过：日志出现「包围盒 None」）
+                    bb_cached = bbox_of(bodies, ufs)
+                    newp2.Save(NXOpen.BasePart.SaveComponents.TrueValue,
+                               NXOpen.BasePart.CloseAfterSave.FalseValue)
+                    try:
+                        os.remove(xt_tmp)
+                    except Exception:
+                        pass
+                else:
+                    p.SaveAs(out_prt)
+                    bb_cached = bbox_of(bodies, ufs)
+                close_all()
+        finally:
+            if staged:
+                # ★ 删除整个隔离目录（源副本 + NX 拆出来的全部组件 prt + 日志）
+                #   目录名唯一（含时间戳+序号），不会碰到别的任务
+                if stage_dir and os.path.isdir(stage_dir):
+                    try:
+                        shutil.rmtree(stage_dir, True)
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        os.remove(import_path)          # 清理临时源副本
+                    except Exception:
+                        pass
+
+        # ★ STEP 分支已在 close_all() 之前算好并缓存到 bb_cached（Tag 失效问题）
+        bb = bb_cached if bb_cached is not None else bbox_of(bodies, ufs)
+        w("  实体 %d 个 | 包围盒 %s"
+          % (len(bodies), [round(v, 1) for v in bb] if bb else None))
+        if len(bodies) == 0:
+            w("  ⚠️ 实体数为 0，请人工确认源文件！")
+
+        if need_move_back:
+            if os.path.exists(final_prt):
+                os.remove(final_prt)
+            shutil.move(out_prt, final_prt)
+            out_prt = final_prt
+        if not os.path.exists(out_prt):
+            raise RuntimeError("转换结束但没有生成 prt")
+        w("  输出: %s (%d KB)" % (out_prt, os.path.getsize(out_prt) // 1024))
+        return True
+    except SystemExit:
+        raise
+    except Exception as e:
+        w("  !! 失败: %s" % str(e)[:220])
+        try:
+            w(traceback.format_exc()[:600])
+        except Exception:
+            pass
+        close_all()
+        return False
+
+
+# ---------------------------------------------------------------- 组装任务列表
+jobs = []   # (源文件, 默认输出目录)
+for SOURCE in SOURCES:
+    ext = os.path.splitext(SOURCE)[1].lower()
+    if os.path.isfile(SOURCE) and ext in (".x_t", ".step", ".stp"):
+        jobs.append((SOURCE, os.path.dirname(SOURCE)))
+    elif os.path.isdir(SOURCE):
+        found = find_3d(SOURCE)
+        if not found:
+            w("!! 目录里没有 .x_t/.step/.stp: %s" % SOURCE)
+            continue
+        w("目录 %s 递归找到 %d 个 3D 文件：" % (SOURCE, len(found)))
+        for f in found[:15]:
+            w("   %s  %s" % (time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(f))), f))
+        if len(found) > 15:
+            w("   ...（其余 %d 个略）" % (len(found) - 15))
+        for f in found:
+            jobs.append((f, os.path.dirname(f)))
+    else:
+        w("!! 跳过（不是 3D 文件或路径不存在）: %s" % SOURCE)
+
+if not jobs:
+    fail("没有可转换的输入")
+
+batch = len(jobs) > 1
+SELF_WORDS = ("self", "本名", "文件名", "filename", "-self")
+self_mode = NAME.strip().lower() in SELF_WORDS
+w("待转换 %d 个 | 命名模式: %s"
+  % (len(jobs), "文件本名" if (self_mode or batch) else "模号(目录名)"))
+
+# ---------------------------------------------------------------- 批量执行
+ok_cnt = 0
+fail_cnt = 0
+for i, (src, sdir) in enumerate(jobs, 1):
+    base = os.path.splitext(os.path.basename(src))[0]
+    out_dir = OUTDIR_ARG if OUTDIR_ARG else sdir
+    if OUTDIR_ARG and not os.path.isdir(out_dir):
+        os.makedirs(out_dir)
+
+    # 命名三规则：self → 本名；指定名 → 单文件直用/批量做前缀；省略 → 批量=本名、单文件=模号
+    if self_mode:
+        nm = base
+    elif NAME:
+        nm = NAME if not batch else "%s_%s" % (NAME, base)
+    else:
+        nm = base if batch else guess_name(sdir)
+
+    w("---- [%d/%d] %s → %s.prt" % (i, len(jobs), os.path.basename(src), nm))
+    if convert_one(src, nm, out_dir, i):
+        ok_cnt += 1
+    else:
+        fail_cnt += 1
+
+w("==== 汇总: 成功 %d / 失败 %d / 共 %d | 总耗时 %.0fs ===="
+  % (ok_cnt, fail_cnt, len(jobs), time.time() - t0))
+w("DONE" if ok_cnt else "DONE(FAIL)")
+if ok_cnt == 0:
+    sys.exit(1)
