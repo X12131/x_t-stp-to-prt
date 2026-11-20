@@ -26,17 +26,24 @@ x_t_to_prt.py —— 模架 3D 外部转换（NX 10.0 基准 · 支持批量）
 
 逻辑：
   1. x_t  → 新建 prt（毫米）+ ufs.Ps.ImportData + 保存
-     step → 直接 OpenBaseDisplay 打开 + SaveAs
-     ★ step 特例（2026-10-29 实测）：多 PRODUCT 的 STEP（TopSolid / 部分 CATIA
-       导出）会让 NX 把每个 PRODUCT 拆成一个独立 part 写盘，一次刷出上百个 prt，
-       而根 part 自己实体为 0。脚本会自动遍历组件树收集实体 → 合并成单个 prt。
+     step → ★ 优先 NX2306 通道（2026-11-20 新增，默认开启）：
+            子进程调 NX2306 导入 STEP（实体完整）→ ParasolidExporter 导出
+            V27 x_t（Ps270Nx100 = NX10 内核）→ NX10 ImportData → 存 prt。
+            实测问题件：43 实体 / 0 片体（NX10 直转是 40 实体 + 552 单面片体）。
+            找不到 NX2306 → 自动降级到下面的 NX10 通道。
+            -no2306 强制降级；-2306 只走 NX2306（不可用则报错）。
+     ★ step 特例（2026-10-29 实测，降级通道）：多 PRODUCT 的 STEP（TopSolid /
+       部分 CATIA 导出）会让 NX 把每个 PRODUCT 拆成一个独立 part 写盘，一次刷出
+       上百个 prt，而根 part 自己实体为 0。脚本会自动遍历组件树收集实体 →
+       合并成单个 prt。
   2. ★ 隔离转换：STEP 源一律先复制到 %TEMP%\\xt2prt\\job_<时间戳>_<序号>\\ 再打开，
      转完整个目录删掉 —— NX 拆出来的组件 prt / 日志全留在临时目录，用户目录干净
-  2b.★ 散面缝合（2026-11-20 新增，默认开启，-nosew 关闭）：NX10 自带的 STEP
+  2b.★ 散面缝合（降级通道专用，默认开启，-nosew 关闭）：NX10 自带的 STEP
      转换器（ST-DEVELOPER v16 / 2014）缝不上某些 CATIA AP214 的闭合壳，会把
      每个面留成独立片体（实测 552 个单面片体，板件"每个面单独一个实体"）。
      导入后自动做一次 Sew（容差 0.01）：552 → 22，301 面合成 1 块整板。
      缝不上的面在日志里报数 —— 这是 NX10 导入缺陷，只能缓解不能 100% 还原。
+     NX2306 通道出来的已经是完整实体，不需要缝合。
   3. 非 ASCII 路径兜底：UF 函数吃 char* → 同样走 ASCII 临时目录，转完搬回
   4. 同名输出已存在 → 默认把旧版归档到 <目录>\\_旧版本\\<时间戳>\\（不覆盖、不堆积）
   5. 日志双份：out/xt_to_prt_log.txt(utf-8 留档) + xt_to_prt_log_console.txt(gbk 给 bat 回显)
@@ -55,6 +62,13 @@ x_t_to_prt.py —— 模架 3D 外部转换（NX 10.0 基准 · 支持批量）
     组件对象上才有 GetChildren()，Prototype 属性可取回 part。
     合并通道 ufs.Ps.ExportData(bodyTags, x_t) + ImportData 实测把 132 个实体并成 1 个 prt。
   · ⚠️ 包围盒必须在 close_all() 之前算：part 一关，body Tag 全失效，bbox_of 会静默返回 None
+  · ★ NX2306 子进程实测：可以！NX10 journal 里 subprocess.Popen 启动 NX2306
+    run_journal，单座许可下不死锁（实测 20~30s 完成）。run_journal 退出码
+    3221226505 是异常值但产物正常 → 以 .ok 标记文件为准，不看 exit code。
+  · NX2306 导出 V27 的 API 铁律：ExportFrom = DisplayedPart（不是 DisplayPart）；
+    ExportSelectionBlock.SelectionScope = EntirePart；ObjectTypes.Solids = True
+    （默认全 False，不设就报"没有有效导出对象"）；版本枚举在
+    NXOpen.ParasolidExporterParasolidVersionOption.Ps270Nx100。
 """
 import sys
 import os
@@ -101,6 +115,15 @@ CLEANUP_STEP = False
 #        301 面合成 1 块整板。无法 100% 还原成实体的部分在日志里明确报出。
 #   -nosew 关闭该步骤（排查用）。
 SEW_ENABLE = True
+# ★ NX2306 优先通道（2026-11-20 新增，默认开启）
+#   NX10 的 STEP 转换器缝不上某些 CATIA 闭合壳（552 单面片体），
+#   NX2306 导入同一 STEP 得到 43 个完整实体。链路：
+#     NX2306 子进程导入 STEP → 组件树收实体 → ParasolidExporter 导出 V27 x_t
+#     → NX10 ImportData 该 x_t → SaveAs prt（V27 = NX10 内核，NX10 可读）
+#   实测：43 实体 / 0 片体（对比 NX10 直转 40 实体 + 552 片体）
+#   -no2306 关闭，强制走 NX10 通道（排查用）
+USE_2306 = True
+_FORCE_2306 = False          # -2306：只走 NX2306，找不到就失败，不降级
 _pos = []
 _i = 0
 while _i < len(ARGS):
@@ -131,6 +154,15 @@ while _i < len(ARGS):
     elif a in ("-nosew", "-nosaw"):
         # ★ 关闭导入后的自动缝合（默认开启）
         SEW_ENABLE = False
+        _i += 1
+    elif a in ("-no2306", "-nx10only"):
+        # ★ 关闭 NX2306 优先通道，强制走 NX10（排查用）
+        USE_2306 = False
+        _i += 1
+    elif a == "-2306":
+        # ★ 显式只走 NX2306（找不到就失败，不降级）—— 保留给需要"必须实体"的场景
+        USE_2306 = True
+        _FORCE_2306 = True
         _i += 1
     else:
         _pos.append(a)
@@ -540,6 +572,126 @@ def count_solid(bodies):
         return -1
 
 
+# ---------------------------------------------------------------- NX2306 优先通道
+# ★ 2026-11-20 新增：NX10 的 STEP 转换器缝不上某些 CATIA 闭合壳，
+#   NX2306 能正确导入。链路：NX2306 子进程导入 STEP → 导出 V27 x_t →
+#   NX10 ImportData → SaveAs prt。实测 43 实体 / 0 片体。
+_NX2306_RJ = None           # None=还没探测；""=没装；路径=可用
+_NX2306_RJ_CACHE = False
+
+
+def find_nx2306_journal():
+    """找 NX2306 的 run_journal.exe。返回路径或 None。只探测一次。"""
+    global _NX2306_RJ, _NX2306_RJ_CACHE
+    if _NX2306_RJ_CACHE:
+        return _NX2306_RJ or None
+    _NX2306_RJ_CACHE = True
+    cands = []
+    # 1) 环境变量（人工兜底）
+    for key in ("NX2306_BASE_DIR", "UGII_NX2306_BASE"):
+        v = os.environ.get(key, "")
+        if v:
+            cands.append(os.path.join(v, "NXBIN", "run_journal.exe"))
+            cands.append(os.path.join(v, "UGII", "run_journal.exe"))
+    # 2) 常见安装位置（NX2306 的 exe 在 NXBIN，实测）
+    for drv in ("D:", "C:", "E:", "F:"):
+        cands.append(os.path.join(drv + os.sep, "Program Files", "Siemens",
+                                  "NX2306", "NXBIN", "run_journal.exe"))
+        cands.append(os.path.join(drv + os.sep, "Program Files", "Siemens",
+                                  "NX2306", "UGII", "run_journal.exe"))
+    for c in cands:
+        try:
+            if os.path.isfile(c):
+                _NX2306_RJ = c
+                return c
+        except Exception:
+            pass
+    _NX2306_RJ = ""
+    return None
+
+
+def convert_step_via_2306(step_path, stage_dir, idx):
+    """
+    调 NX2306 子进程把 STEP 转成 V27 x_t。
+    返回 (x_t路径, 日志说明)；失败返回 (None, 原因)。
+    ⚠️ 不依赖 exit code（NX run_journal 退出码不可信），以 .ok 标记文件 + x_t 存在为准。
+    """
+    rj = find_nx2306_journal()
+    if not rj:
+        return None, "未找到 NX2306"
+    child = os.path.join(_HERE, "step2306_to_x_t.py")
+    if not os.path.isfile(child):
+        return None, "缺 step2306_to_x_t.py"
+
+    work = stage_dir or tempfile.gettempdir()
+    base = "v27_%d_%d" % (int(time.time()), idx)
+    dst = os.path.join(work, base + ".x_t")
+    job = os.path.join(work, base + ".job.txt")
+    flag = dst + ".ok"
+    for p in (dst, job, flag):
+        try:
+            if os.path.isfile(p):
+                os.remove(p)
+        except Exception:
+            pass
+    # JOB 文件必须纯 ASCII（路径已由 ascii_stage 保证）
+    try:
+        with open(job, "w") as f:
+            f.write(step_path + "\n")
+            f.write(dst + "\n")
+    except Exception as e:
+        return None, "写 JOB 失败: %s" % str(e)[:100]
+
+    env = dict(os.environ)
+    env["XT2PRT_JOB_FILE"] = job
+    lic = env.get("SPLM_LICENSE_SERVER", "")
+    if not lic:
+        env["SPLM_LICENSE_SERVER"] = (r"C:\Program Files (x86)\CAP NX License Servers Lite"
+                                      r"\licence.dat")
+    child_log = os.path.join(_LOGDIR, "nx2306_child_log.txt")
+
+    try:
+        import subprocess
+        lf = open(child_log, "wb")
+        try:
+            t0 = time.time()
+            proc = subprocess.Popen([rj, child], env=env, stdout=lf,
+                                    stderr=subprocess.STDOUT)
+            # 轮询等（timeout 600s；NX10 Python 3.3 没有 subprocess.run）
+            rc = None
+            for _ in range(600):
+                rc = proc.poll()
+                if rc is not None:
+                    break
+                time.sleep(1)
+            if rc is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                return None, "NX2306 子进程超时 600s"
+            w("  · NX2306 子进程结束 rc=%s (%.1fs)" % (rc, time.time() - t0))
+        finally:
+            try:
+                lf.close()
+            except Exception:
+                pass
+    except Exception as e:
+        return None, "启动 NX2306 失败: %s: %s" % (type(e).__name__, str(e)[:120])
+
+    if not (os.path.isfile(flag) and os.path.isfile(dst) and os.path.getsize(dst) > 1000):
+        return None, "NX2306 未产出 V27 x_t（看 out/nx2306_child_log.txt）"
+    try:
+        os.remove(flag)
+    except Exception:
+        pass
+    try:
+        os.remove(job)
+    except Exception:
+        pass
+    return dst, "OK %.2f MB" % (os.path.getsize(dst) / 1048576.0)
+
+
 def sew_sheets(part, tag=""):
     """把 part 里的散面片体缝合成整块。返回 (缝合前片体数, 缝合后片体数, 缝后最大面数)"""
     if not SEW_ENABLE:
@@ -667,72 +819,108 @@ def convert_one(src, out_name, out_dir, idx):
                 ufs.Ps.ImportData(import_path)          # ★ Parasolid 导入
                 bodies = list(newpart.Bodies)
                 n_solid = count_solid(bodies)
+                # ★ 包围盒必须在 close_all() 之前算（Tag 失效问题），x_t 分支以前漏了
+                bb_cached = bbox_of(bodies, ufs)
                 newpart.Save(NXOpen.BasePart.SaveComponents.TrueValue,
                              NXOpen.BasePart.CloseAfterSave.FalseValue)
                 close_all()
             else:
-                # ★★ STEP 双路径（2026-10-29 实测新增）
-                #   普通 STEP：根 part 直接带实体 → SaveAs 即可
-                #   多 PRODUCT STEP（TopSolid/部分 CATIA 导出）：NX 把每个 PRODUCT
-                #   拆成独立 part 写盘，根 part 实体为 0，全在组件里 →
-                #   必须遍历组件树收实体，合并成一个 prt，否则用户目录留上百个 prt
-                p, st = s.Parts.OpenBaseDisplay(import_path)
-                if p is None:
-                    raise RuntimeError("OpenBaseDisplay 返回 None（STEP 转换器未装？）")
-                bodies = list(p.Bodies)
-                comp_tags = []
-                if not bodies:
-                    try:
-                        root = p.ComponentAssembly.RootComponent
-                        collect_component_bodies(root, ufs, comp_tags)
-                    except Exception as e:
-                        w("  ⚠️ 组件树遍历失败: %s" % str(e)[:120])
-                    if comp_tags:
-                        w("  · 根 part 无实体，从组件里收到 %d 个实体 → 合并成单个 prt"
-                          % len(comp_tags))
-                if os.path.exists(out_prt):
-                    os.remove(out_prt)
+                # ★★★ 优先通道（2026-11-20）：NX2306 导入 STEP 更可靠
+                #   NX10 的转换器缝不上某些 CATIA 闭合壳 → 552 单面片体；
+                #   NX2306 同一 STEP 得到 43 个完整实体。链路：
+                #     NX2306 子进程 → V27 x_t → NX10 ImportData → prt
+                #   V27 = NX10 内核，NX10 可读。找不到 NX2306 就降级到下面的 NX10 通道。
+                v27_xt = None
+                if USE_2306:
+                    v27_xt, _msg = convert_step_via_2306(import_path, stage_dir, idx)
+                    if v27_xt:
+                        w("  · NX2306 优先通道成功: %s" % _msg)
+                    else:
+                        w("  · NX2306 通道跳过: %s" % _msg)
+                        if _FORCE_2306:
+                            raise RuntimeError("-2306 指定只走 NX2306，但不可用: %s" % _msg)
 
-                if comp_tags:
-                    # ⚠️ 顺序铁律：必须在 close_all() 之前导出！
-                    #    close_all 会把组件 part 一起关掉，body Tag 立刻失效
-                    xt_tmp = os.path.join(stage_dir or tempfile.gettempdir(),
-                                          "merge_%d_%d.x_t" % (int(time.time()), idx))
-                    ufs.Ps.ExportData(comp_tags, xt_tmp)
-                    close_all()                       # 此时组件已导出，可安全关闭
-                    newp2 = s.Parts.NewDisplay(out_prt, _mm_units())
-                    ufs.Ps.ImportData(xt_tmp)
-                    # ★ 导入后补一次缝合：NX10 的 STEP 转换器会把大板的每个面
-                    #   留成独立片体，不缝就是"每个面一个实体"
-                    _n0, _n1, _big = sew_sheets(newp2)
-                    if _n0 >= _SEW_MIN_SHEETS:
-                        w("  · 散面缝合：片体 %d → %d（最大一块 %d 面）"
-                          % (_n0, _n1, _big))
-                        if _n1:
-                            w("    ⚠️ 仍有 %d 个片体缝不上（NX10 导入缺陷），"
-                              "如需实体请用高版本 NX 重转" % _n1)
-                    bodies = list(newp2.Bodies)
+                if v27_xt:
+                    # V27 x_t → NX10 prt（干净的实体，不需要 Sew）
+                    if os.path.exists(out_prt):
+                        os.remove(out_prt)
+                    newpv = s.Parts.NewDisplay(out_prt, _mm_units())
+                    ufs.Ps.ImportData(v27_xt)
+                    bodies = list(newpv.Bodies)
                     n_solid = count_solid(bodies)
-                    # ★ 包围盒必须在 close_all() 之前算：关掉 part 后 Tag 全部失效，
-                    #   bbox_of 会静默返回 None（踩过：日志出现「包围盒 None」）
                     bb_cached = bbox_of(bodies, ufs)
-                    newp2.Save(NXOpen.BasePart.SaveComponents.TrueValue,
+                    w("  · NX2306 V27 通道: %d 实体 / %d 片体"
+                      % (n_solid, len(bodies) - n_solid))
+                    newpv.Save(NXOpen.BasePart.SaveComponents.TrueValue,
                                NXOpen.BasePart.CloseAfterSave.FalseValue)
+                    close_all()
                     try:
-                        os.remove(xt_tmp)
+                        os.remove(v27_xt)
                     except Exception:
                         pass
                 else:
-                    # ★ 单 part 的 STEP 也可能被转换器拆成散面，导入后补缝
-                    _n0, _n1, _big = sew_sheets(p)
-                    if _n0 >= _SEW_MIN_SHEETS:
-                        w("  · 散面缝合：片体 %d → %d（最大一块 %d 面）"
-                          % (_n0, _n1, _big))
+                    # ★★ STEP 双路径（2026-10-29 实测新增）
+                    #   普通 STEP：根 part 直接带实体 → SaveAs 即可
+                    #   多 PRODUCT STEP（TopSolid/部分 CATIA 导出）：NX 把每个 PRODUCT
+                    #   拆成独立 part 写盘，根 part 实体为 0，全在组件里 →
+                    #   必须遍历组件树收实体，合并成一个 prt，否则用户目录留上百个 prt
+                    p, st = s.Parts.OpenBaseDisplay(import_path)
+                    if p is None:
+                        raise RuntimeError("OpenBaseDisplay 返回 None（STEP 转换器未装？）")
                     bodies = list(p.Bodies)
-                    n_solid = count_solid(bodies)
-                    p.SaveAs(out_prt)
-                    bb_cached = bbox_of(bodies, ufs)
-                close_all()
+                    comp_tags = []
+                    if not bodies:
+                        try:
+                            root = p.ComponentAssembly.RootComponent
+                            collect_component_bodies(root, ufs, comp_tags)
+                        except Exception as e:
+                            w("  ⚠️ 组件树遍历失败: %s" % str(e)[:120])
+                        if comp_tags:
+                            w("  · 根 part 无实体，从组件里收到 %d 个实体 → 合并成单个 prt"
+                              % len(comp_tags))
+                    if os.path.exists(out_prt):
+                        os.remove(out_prt)
+
+                    if comp_tags:
+                        # ⚠️ 顺序铁律：必须在 close_all() 之前导出！
+                        #    close_all 会把组件 part 一起关掉，body Tag 立刻失效
+                        xt_tmp = os.path.join(stage_dir or tempfile.gettempdir(),
+                                              "merge_%d_%d.x_t" % (int(time.time()), idx))
+                        ufs.Ps.ExportData(comp_tags, xt_tmp)
+                        close_all()                       # 此时组件已导出，可安全关闭
+                        newp2 = s.Parts.NewDisplay(out_prt, _mm_units())
+                        ufs.Ps.ImportData(xt_tmp)
+                        # ★ 导入后补一次缝合：NX10 的 STEP 转换器会把大板的每个面
+                        #   留成独立片体，不缝就是"每个面一个实体"
+                        _n0, _n1, _big = sew_sheets(newp2)
+                        if _n0 >= _SEW_MIN_SHEETS:
+                            w("  · 散面缝合：片体 %d → %d（最大一块 %d 面）"
+                              % (_n0, _n1, _big))
+                            if _n1:
+                                w("    ⚠️ 仍有 %d 个片体缝不上（NX10 导入缺陷），"
+                                  "如需实体请用高版本 NX 重转" % _n1)
+                        bodies = list(newp2.Bodies)
+                        n_solid = count_solid(bodies)
+                        # ★ 包围盒必须在 close_all() 之前算：关掉 part 后 Tag 全部失效，
+                        #   bbox_of 会静默返回 None（踩过：日志出现「包围盒 None」）
+                        bb_cached = bbox_of(bodies, ufs)
+                        newp2.Save(NXOpen.BasePart.SaveComponents.TrueValue,
+                                   NXOpen.BasePart.CloseAfterSave.FalseValue)
+                        try:
+                            os.remove(xt_tmp)
+                        except Exception:
+                            pass
+                    else:
+                        # ★ 单 part 的 STEP 也可能被转换器拆成散面，导入后补缝
+                        _n0, _n1, _big = sew_sheets(p)
+                        if _n0 >= _SEW_MIN_SHEETS:
+                            w("  · 散面缝合：片体 %d → %d（最大一块 %d 面）"
+                              % (_n0, _n1, _big))
+                        bodies = list(p.Bodies)
+                        n_solid = count_solid(bodies)
+                        p.SaveAs(out_prt)
+                        bb_cached = bbox_of(bodies, ufs)
+                    close_all()
         finally:
             if staged:
                 # ★ 删除整个隔离目录（源副本 + NX 拆出来的全部组件 prt + 日志）
