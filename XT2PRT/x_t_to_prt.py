@@ -32,6 +32,11 @@ x_t_to_prt.py —— 模架 3D 外部转换（NX 10.0 基准 · 支持批量）
        而根 part 自己实体为 0。脚本会自动遍历组件树收集实体 → 合并成单个 prt。
   2. ★ 隔离转换：STEP 源一律先复制到 %TEMP%\\xt2prt\\job_<时间戳>_<序号>\\ 再打开，
      转完整个目录删掉 —— NX 拆出来的组件 prt / 日志全留在临时目录，用户目录干净
+  2b.★ 散面缝合（2026-11-20 新增，默认开启，-nosew 关闭）：NX10 自带的 STEP
+     转换器（ST-DEVELOPER v16 / 2014）缝不上某些 CATIA AP214 的闭合壳，会把
+     每个面留成独立片体（实测 552 个单面片体，板件"每个面单独一个实体"）。
+     导入后自动做一次 Sew（容差 0.01）：552 → 22，301 面合成 1 块整板。
+     缝不上的面在日志里报数 —— 这是 NX10 导入缺陷，只能缓解不能 100% 还原。
   3. 非 ASCII 路径兜底：UF 函数吃 char* → 同样走 ASCII 临时目录，转完搬回
   4. 同名输出已存在 → 默认把旧版归档到 <目录>\\_旧版本\\<时间戳>\\（不覆盖、不堆积）
   5. 日志双份：out/xt_to_prt_log.txt(utf-8 留档) + xt_to_prt_log_console.txt(gbk 给 bat 回显)
@@ -88,6 +93,14 @@ LIST_OPT = None
 OVERWRITE_MODE = "archive"
 CLEANUP_ONLY = False
 CLEANUP_STEP = False
+# ★ 缝合开关（2026-11-20 新增）
+#   成因：NX10 自带的 STEP 转换器（ST-DEVELOPER v16 / 2014）遇到某些 CATIA AP214
+#        导出的闭合壳会缝合失败，把每个 ADVANCED_FACE 留成独立单面片体。
+#        例：11-20.stp → 592 body = 40 实体 + 552 个单面片体（板件"每个面一片"）。
+#   对策：导入后对片体统一做一次 Sew（容差 0.01）。实测 552 → 22，
+#        301 面合成 1 块整板。无法 100% 还原成实体的部分在日志里明确报出。
+#   -nosew 关闭该步骤（排查用）。
+SEW_ENABLE = True
 _pos = []
 _i = 0
 while _i < len(ARGS):
@@ -114,6 +127,10 @@ while _i < len(ARGS):
     elif a in ("-cleanstep", "-stepclean"):
         # ★ 清理 NX 从多 PRODUCT STEP 拆出来的数字名组件 prt（1.prt / Assem1.prt …）
         CLEANUP_STEP = True
+        _i += 1
+    elif a in ("-nosew", "-nosaw"):
+        # ★ 关闭导入后的自动缝合（默认开启）
+        SEW_ENABLE = False
         _i += 1
     else:
         _pos.append(a)
@@ -465,6 +482,7 @@ if OUTDIR_ARG:
 try:
     import NXOpen
     import NXOpen.UF
+    import NXOpen.Features          # ★ 缝合要用 NXOpen.Features.SewBuilder
 except Exception as e:
     fail("import NXOpen 失败: %s" % str(e)[:200])
 
@@ -488,6 +506,95 @@ def close_all():
             ufs.Part.CloseAll()
         except Exception:
             pass
+
+
+# ---------------------------------------------------------------- 散面缝合
+# ★ 2026-11-20 新增：修补 NX10 STEP 转换器的缝合失败
+#   实测（CARCASSE D54 MALE OK.stp，CATIA AP214，3.5MB）：
+#     NX10   → 592 body = 40 实体 + 552 个单面片体
+#     NX2306 →  43 实体（0 片体）
+#   缝合后：552 → 22 个片体，301 面合成 1 块整板；但两个大板仍差 12/21 个面
+#   缝不上（容差 0.01~0.3 结果完全一致）→ 只能缓解，不能 100% 还原
+# ⚠️ NX10 API 铁律（踩过的坑）：
+#   · 建 builder 必须传 NXOpen.Features.Feature.Null，不能传 None
+#   · TargetBodies 是 SelectObjectList，必须逐个 Add，塞 list 会被静默忽略
+#   · Tolerance 是 float 属性，不是表达式（没有 RightHandSide）
+#   · 提交要用 CommitFeature()，用 Commit() 会报 Missing target body
+#   · UF 的缝合在 ufs.Modeling（不是 ufs.Modl），且 type_body=1 只吃实体的面
+_SEW_MIN_SHEETS = 20      # 少于这个数认为不是"导入散面"，不碰（避免误焊正常片体）
+_SEW_TOL = 0.01
+
+
+def count_solid(bodies):
+    """数实体个数（片体不算）。失败返回 -1，调用方降级打印。"""
+    try:
+        n = 0
+        for b in bodies:
+            try:
+                if bool(b.IsSolidBody):
+                    n += 1
+            except Exception:
+                pass
+        return n
+    except Exception:
+        return -1
+
+
+def sew_sheets(part, tag=""):
+    """把 part 里的散面片体缝合成整块。返回 (缝合前片体数, 缝合后片体数, 缝后最大面数)"""
+    if not SEW_ENABLE:
+        return 0, 0, 0
+    try:
+        sheets = [b for b in list(part.Bodies) if not bool(b.IsSolidBody)]
+    except Exception:
+        return 0, 0, 0
+    n0 = len(sheets)
+    if n0 < _SEW_MIN_SHEETS:
+        return n0, n0, 0
+    try:
+        s.Parts.SetWork(part)
+    except Exception:
+        pass
+    try:
+        sheets.sort(key=lambda x: len(list(x.GetFaces())))
+    except Exception:
+        pass
+    builder = None
+    try:
+        builder = part.Features.CreateSewBuilder(NXOpen.Features.Feature.Null)
+        builder.Type = NXOpen.Features.SewBuilderTypes.Sheet
+        builder.Tolerance = _SEW_TOL
+        try:
+            builder.OutputMultipleSheets = True    # 允许缝不成一整块（不整块报错）
+        except Exception:
+            pass
+        builder.TargetBodies.Add(sheets[-1])      # 面数最多的当目标
+        for x in sheets[:-1]:
+            try:
+                builder.ToolBodies.Add(x)
+            except Exception:
+                pass
+        builder.CommitFeature()
+    except Exception as e:
+        w("  ⚠️ 缝合失败（prt 仍可用，只是散面还在）: %s" % str(e)[:140])
+        return n0, n0, 0
+    finally:
+        if builder is not None:
+            try:
+                builder.Destroy()
+            except Exception:
+                pass
+    try:
+        left = [b for b in list(part.Bodies) if not bool(b.IsSolidBody)]
+    except Exception:
+        left = []
+    big = 0
+    for b in left:
+        try:
+            big = max(big, len(list(b.GetFaces())))
+        except Exception:
+            pass
+    return n0, len(left), big
 
 
 # ---------------------------------------------------------------- 单文件转换
@@ -543,6 +650,7 @@ def convert_one(src, out_name, out_dir, idx):
         if staged:
             stage_dir = os.path.dirname(import_path)
         bb_cached = None      # ★ STEP 分支在 close_all 前算好包围盒缓存（Tag 失效问题）
+        n_solid = -1          # ★ 实体个数（close_all 后 body Tag 失效，必须提前数）
         comp_tags = []
         try:
             if ext == ".x_t":
@@ -558,6 +666,7 @@ def convert_one(src, out_name, out_dir, idx):
                 newpart = s.Parts.NewDisplay(out_prt, units)
                 ufs.Ps.ImportData(import_path)          # ★ Parasolid 导入
                 bodies = list(newpart.Bodies)
+                n_solid = count_solid(bodies)
                 newpart.Save(NXOpen.BasePart.SaveComponents.TrueValue,
                              NXOpen.BasePart.CloseAfterSave.FalseValue)
                 close_all()
@@ -593,7 +702,17 @@ def convert_one(src, out_name, out_dir, idx):
                     close_all()                       # 此时组件已导出，可安全关闭
                     newp2 = s.Parts.NewDisplay(out_prt, _mm_units())
                     ufs.Ps.ImportData(xt_tmp)
+                    # ★ 导入后补一次缝合：NX10 的 STEP 转换器会把大板的每个面
+                    #   留成独立片体，不缝就是"每个面一个实体"
+                    _n0, _n1, _big = sew_sheets(newp2)
+                    if _n0 >= _SEW_MIN_SHEETS:
+                        w("  · 散面缝合：片体 %d → %d（最大一块 %d 面）"
+                          % (_n0, _n1, _big))
+                        if _n1:
+                            w("    ⚠️ 仍有 %d 个片体缝不上（NX10 导入缺陷），"
+                              "如需实体请用高版本 NX 重转" % _n1)
                     bodies = list(newp2.Bodies)
+                    n_solid = count_solid(bodies)
                     # ★ 包围盒必须在 close_all() 之前算：关掉 part 后 Tag 全部失效，
                     #   bbox_of 会静默返回 None（踩过：日志出现「包围盒 None」）
                     bb_cached = bbox_of(bodies, ufs)
@@ -604,6 +723,13 @@ def convert_one(src, out_name, out_dir, idx):
                     except Exception:
                         pass
                 else:
+                    # ★ 单 part 的 STEP 也可能被转换器拆成散面，导入后补缝
+                    _n0, _n1, _big = sew_sheets(p)
+                    if _n0 >= _SEW_MIN_SHEETS:
+                        w("  · 散面缝合：片体 %d → %d（最大一块 %d 面）"
+                          % (_n0, _n1, _big))
+                    bodies = list(p.Bodies)
+                    n_solid = count_solid(bodies)
                     p.SaveAs(out_prt)
                     bb_cached = bbox_of(bodies, ufs)
                 close_all()
@@ -624,8 +750,13 @@ def convert_one(src, out_name, out_dir, idx):
 
         # ★ STEP 分支已在 close_all() 之前算好并缓存到 bb_cached（Tag 失效问题）
         bb = bb_cached if bb_cached is not None else bbox_of(bodies, ufs)
-        w("  实体 %d 个 | 包围盒 %s"
-          % (len(bodies), [round(v, 1) for v in bb] if bb else None))
+        if n_solid >= 0:
+            w("  结果 %d 个：实体 %d / 片体 %d | 包围盒 %s"
+              % (len(bodies), n_solid, len(bodies) - n_solid,
+                 [round(v, 1) for v in bb] if bb else None))
+        else:
+            w("  结果 %d 个 | 包围盒 %s"
+              % (len(bodies), [round(v, 1) for v in bb] if bb else None))
         if len(bodies) == 0:
             w("  ⚠️ 实体数为 0，请人工确认源文件！")
 

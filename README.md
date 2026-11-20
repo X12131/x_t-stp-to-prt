@@ -45,7 +45,7 @@ NX 的 `.prt` **只向下兼容**：高版本保存的 prt，低版本打不开�
 
 ```
 XT转PRT_NX10.bat -args <源文件或目录...> [-n 名字|self] [-o 输出目录]
-                 [-keep] [-purge] [-cleanup] [-cleanstep]
+                 [-keep] [-purge] [-cleanup] [-cleanstep] [-nosew]
 ```
 
 | 参数 | 含义 |
@@ -56,6 +56,7 @@ XT转PRT_NX10.bat -args <源文件或目录...> [-n 名字|self] [-o 输出目�
 | `-purge` | 同名直接删旧覆盖 |
 | `-cleanup` | 只整理历史时间戳 prt，不启动 NX |
 | `-cleanstep` | 只归档 STEP 组件 prt，不启动 NX |
+| `-nosew` | 关闭导入后的自动散面缝合（排查用，见下节） |
 
 ---
 
@@ -92,6 +93,38 @@ NX 打开时会把每个 PRODUCT 拆成独立 part 写到源文件旁边，于�
    最终只输出一个 prt（实测 132 个实体合并成 1 个 18.9 MB 文件）。
 
 老版本残留的组件 prt 用 `清理STEP组件.bat` 归档，只搬不删。
+
+---
+
+## 关于「板件的每个面单独一个实体」
+
+NX10 自带的 STEP 转换器（ST-DEVELOPER v16，2014 年）在**某些 CATIA AP214 导出的闭合壳**上会缝合失败，
+把每个 `ADVANCED_FACE` 留成独立单面片体。
+
+实测样本（3.5 MB，23 个 PRODUCT）：
+
+| 导入方式 | 结果 |
+| --- | --- |
+| NX10 | 592 个 body = 40 实体 + **552 个单面片体** |
+| NX2306 | 43 个 body = **43 实体**，0 片体 |
+
+本工具的处理：导入合并后**自动做一次 Sew**（容差 0.01），把散面缝回整块。
+
+- 实测 552 个片体 → 22 个，其中一块板 301 个面合成整体，不再是"每个面一个实体"；
+- 但两个大板仍有 12 / 21 个面缝不上（容差从 0.01 调到 0.3 结果完全一致），
+  **无法 100% 还原成实体** —— 这是 NX10 导入的几何缺陷，只能缓解；
+- 日志会明确报出「散面缝合：片体 552 → 22 / 仍有 N 个片体缝不上」。
+
+需要**完全干净的实体**时，用高版本 NX（NX12 / NX2306）转同一个 STEP，
+再用 NX10 转存，或直接把高版本 prt 给高版本 NX 用 —— `.prt` 只向下兼容。
+
+`-nosew` 可关闭这一步，用于对比或排查。
+
+> NX10 缝合 API 的坑（改代码时注意）：builder 必须传 `NXOpen.Features.Feature.Null`
+> （传 `None` 报类型错）；`TargetBodies` 是 `SelectObjectList`，要逐个 `Add`，
+> 塞 list 会被静默忽略；`Tolerance` 是 float 不是表达式；提交要用 `CommitFeature()`
+> 而不是 `Commit()`；UF 的缝合在 `ufs.Modeling`（不在 `ufs.Modl`），
+> 且 `type_body=1(Solid)` 只接受实体的面。
 
 ---
 
