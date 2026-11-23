@@ -504,7 +504,18 @@ def guess_name(d):
 t0 = time.time()
 w("")
 w("=" * 62)
-w("==== %s | NX10 基准版（批量）====" % time.strftime("%Y-%m-%d %H:%M:%S"))
+# ★ 版本横幅必须反映【本次任务实际走的通道】，不能写死"NX10 基准版"，
+#   也不能无条件写"NX2306 优先"——x_t 源从来不走 NX2306（Parasolid 直接读入），
+#   写错会让 CMD 窗口提示与实际转换对不上。
+_exts = set(os.path.splitext(str(x))[1].lower() for x in SOURCES)
+_has_step = bool(_exts & set((".step", ".stp")))
+if not _has_step:
+    _banner = "x_t → NX10 直接导入（本任务不涉及 NX2306）"
+elif USE_2306:
+    _banner = "STEP优先NX2306→V27→NX10 / 无NX2306降级NX10+Sew"
+else:
+    _banner = "STEP→NX10 通道（-no2306，含散面缝合）"
+w("==== %s | %s ====" % (time.strftime("%Y-%m-%d %H:%M:%S"), _banner))
 w("源: %s" % SOURCES)
 if NAME:
     w("输出名参数: %s" % NAME)

@@ -3,9 +3,9 @@ rem ★ PATH 表 System32：chcp/findstr/more/tasklist 在 System32，
 rem   现 PATH 不完时时（关后任务　部后起之关本考效，更根了内天手，本贽公所、
 if not defined SystemRoot set "SystemRoot=C:\Windows"
 set "PATH=%SystemRoot%\System32;%SystemRoot%;%PATH%"
-title XT/STP 转 PRT（NX10 基准·便携·实时进度）
+title XT/STP 转 PRT（STEP优先NX2306·便携·实时进度）
 rem ============================================================
-rem  XT/STP 转 PRT（NX10 基准·便携·实时进度版）
+rem  XT/STP 转 PRT（STEP优先NX2306→V27→NX10，无则降级NX10+Sew）
 rem  把 x_t / step / stp 文件（或一整个文件夹）拖到本文件图标上。
 rem  · 拖文件夹 = 递归转里面全部 3D，默认按文件本名输出
 rem  · 用 NX10 转换，转出的 prt 在 NX10 / NX11 / NX12 / NX2306 都能打开
@@ -117,6 +117,13 @@ if not defined RJDIR (
   exit /b 1
 )
 echo %RJDIR%| findstr /I /C:"NX 10.0" >nul || echo [警告] 本机没装 NX10，改用 %NXDIR% 转换，旧版本可能打不开结果。
+echo.
+echo [通道] STEP/STP 优先 NX2306 转出完整实体（找不到则自动降级 NX10+Sew）
+set "NX2306RJ="
+if exist "D:\Program Files\Siemens\NX2306\NXBIN\run_journal.exe" set "NX2306RJ=D:\Program Files\Siemens\NX2306\NXBIN\run_journal.exe"
+if not defined NX2306RJ if exist "C:\Program Files\Siemens\NX2306\NXBIN\run_journal.exe" set "NX2306RJ=C:\Program Files\Siemens\NX2306\NXBIN\run_journal.exe"
+if defined NX2306RJ (echo         检测到 NX2306: %NX2306RJ%) else (echo         未检测到 NX2306, 将走 NX10 降级通道)
+
 
 rem ---------- 3. 许可证（仅供本机没配置时兜底，没参数才改默认）----------
 if not defined SPLM_LICENSE_SERVER if exist "C:\Program Files (x86)\CAP NX License Servers Lite\licence.dat" set "SPLM_LICENSE_SERVER=C:\Program Files (x86)\CAP NX License Servers Lite\licence.dat"
@@ -137,7 +144,7 @@ set "PATH=%RJDIR%;%PATH%"
 set "DISPLAY=LOCALPC:0.0"
 cd /d "%RJDIR%"
 echo.
-echo 使用 NX: %NXDIR%
+echo 主控 NX: %NXDIR%（存 prt 用它）
 rem ★ 先删旧日志，防止上一轮的 DONE 残留让进度循环提前退出
 if exist "%LOGC%" del "%LOGC%" >nul 2>&1
 if exist "%TOOLDIR%out\xt_to_prt_log.txt" del "%TOOLDIR%out\xt_to_prt_log.txt" >nul 2>&1
@@ -166,7 +173,10 @@ if %STALL% GEQ 300 (
   taskkill /F /IM run_journal.exe >nul 2>&1
   goto showlog
 )
-if exist "%LOGC%" findstr /C:"DONE" "%LOGC%" >nul 2>&1 if not errorlevel 1 goto finish
+if not exist "%LOGC%" goto nodone
+findstr /C:"DONE" "%LOGC%" >nul 2>&1
+if not errorlevel 1 goto finish
+:nodone
 tasklist /FI "IMAGENAME eq run_journal.exe" 2>nul | find /I "run_journal.exe" >nul 2>&1
 if errorlevel 1 goto died
 goto waitloop
