@@ -42,15 +42,36 @@ def w(msg):
 
 
 def collect_component_bodies(root_comp, ufs, acc, depth=0, limit=20000):
-    """递归收集组件树里所有实体的 Tag（NX2306 的 GetChildren 正常）"""
+    r"""
+    递归收集组件树里所有【带装配位置】的实体 Tag。
+
+    ⚠️ 2026-12-04 重大 bug 修复（用户反馈"建模全部挤在一块"）：
+      旧代码直接收 comp.Prototype.Bodies —— 那是【原型/局部坐标】，
+      所有同款零件（回位针/螺丝/顶针）都堆在原点 (X[-15,15] Y[-15,15])，
+      完全丢失装配位置。
+      正确做法：对每个原型 body 调 comp.FindOccurrence(b) 拿到【occurrence】，
+      occurrence 才带组件的 Placement（平移+旋转）。
+
+      实测（11-157 模架 STEP，82 个实体）：
+        原型   RETURN_PIN X[-15,15]  Y[-15,15]   ← 全挤原点
+        occ    RETURN_PIN X[-82,-52] Y[190,220]  ← 分散到四角，正确
+    API 依据：NXOpen.Assemblies.Component.FindOccurrence(NXOpen.NXObject)
+    """
     if root_comp is None or depth > 12 or len(acc) >= limit:
         return
     try:
         proto = root_comp.Prototype
         if proto is not None:
             for b in list(proto.Bodies):
-                if len(acc) < limit:
-                    acc.append(b.Tag)
+                if len(acc) >= limit:
+                    break
+                # ★ 关键：收 occurrence（带装配位置），不是原型（局部坐标）
+                try:
+                    occ = root_comp.FindOccurrence(b)
+                    tag = occ.Tag if occ is not None else b.Tag
+                except Exception:
+                    tag = b.Tag          # 找不到 occurrence 就退回原型（聊胜于无）
+                acc.append(tag)
     except Exception:
         pass
     kids = []

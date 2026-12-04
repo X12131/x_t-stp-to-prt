@@ -417,13 +417,22 @@ def collect_component_bodies(root_comp, ufs, acc, depth=0, limit=20000):
     组件对象上才有 GetChildren()，Prototype 属性可取回 part。"""
     if root_comp is None or depth > 12 or len(acc) >= limit:
         return
-    # 取 Prototype part 的实体
+    # 取实体：★ 必须收 occurrence（带装配位置），不是 Prototype（局部坐标）
+    # ⚠️ 2026-12-04 修复：旧代码收 Prototype.Bodies，导致装配体里所有同款零件
+    #    回位针/螺丝/顶针全挤在原点。FindOccurrence 把原型 body 转成 occurrence。
+    #    NX10/NX2306 均有此方法（实测 NX10 Component 含 FindOccurrence）。
     try:
         proto = getattr(root_comp, "Prototype")
         if proto is not None:
             for b in list(proto.Bodies):
-                if len(acc) < limit:
-                    acc.append(b.Tag)
+                if len(acc) >= limit:
+                    break
+                try:
+                    occ = root_comp.FindOccurrence(b)
+                    tag = occ.Tag if occ is not None else b.Tag
+                except Exception:
+                    tag = b.Tag
+                acc.append(tag)
     except Exception:
         pass
     # 递归子组件
