@@ -56,6 +56,26 @@ if not defined PASSARGS (
   exit /b 1
 )
 :haveargs
+rem ---------- 自选输出版本 -v 10|12|2306（默认 10 保持兼容）----------
+set "TARGET_NXDIR="
+set "TARGET_RJDIR="
+set "TARGET_TAG="
+echo %PASSARGS%| findstr /I /C:"-v 12" >nul 2>&1
+if not errorlevel 1 (
+  set "TARGET_TAG=12"
+  if exist "C:\Program Files\Siemens\NX 12.0\NXBIN\run_journal.exe" set "TARGET_NXDIR=C:\Program Files\Siemens\NX 12.0"
+  if exist "D:\Program Files\Siemens\NX 12.0\NXBIN\run_journal.exe" set "TARGET_NXDIR=D:\Program Files\Siemens\NX 12.0"
+)
+echo %PASSARGS%| findstr /I /C:"-v 2306" >nul 2>&1
+if not errorlevel 1 (
+  set "TARGET_TAG=2306"
+  if exist "D:\Program Files\Siemens\NX2306\NXBIN\run_journal.exe" set "TARGET_NXDIR=D:\Program Files\Siemens\NX2306"
+)
+if defined TARGET_TAG if not defined TARGET_NXDIR (
+  echo [错误] 找不到 NX%TARGET_TAG%，无法按所选版本输出
+  pause
+  exit /b 1
+)
 
 rem ---------- 0. 清理模式短路（-cleanstep / -cleanup 不需要 NX）----------
 rem   这两个动作只搬文件、不碰 NX。走正常流程会：探测校验 NX 安装（无意义）、
@@ -138,6 +158,11 @@ if not errorlevel 1 (
 )
 
 rem ---------- 4. 运行（后台启动 + 每 2 秒滚动回显日志新增行）----------
+rem 若选了输出版本，切换到那个 NX 的环境直接跑整个转换
+if defined TARGET_NXDIR set "NXDIR=%TARGET_NXDIR%"
+if defined TARGET_NXDIR if exist "%TARGET_NXDIR%\UGII\run_journal.exe" set "RJDIR=%TARGET_NXDIR%\UGII"
+if defined TARGET_NXDIR if exist "%TARGET_NXDIR%\NXBIN\run_journal.exe" set "RJDIR=%TARGET_NXDIR%\NXBIN"
+if defined TARGET_TAG echo 输出版本: NX%TARGET_TAG%
 set "UGII_BASE_DIR=%NXDIR%"
 set "UGII_ROOT_DIR=%RJDIR%"
 set "PATH=%RJDIR%;%PATH%"

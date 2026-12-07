@@ -124,6 +124,19 @@ SEW_ENABLE = True
 #   -no2306 关闭，强制走 NX10 通道（排查用）
 USE_2306 = True
 _FORCE_2306 = False          # -2306：只走 NX2306，找不到就失败，不降级
+# ★ 自选输出版本（2026-12-07 新增）
+#   -v 10 | 12 | 2306 ：转换完成后用指定版本的 NX 把 prt 转存成对应版本
+#   默认 "" = 保持 NX10 输出（所有版本能开，最兼容）
+#   ⚠️ prt 只向下兼容：选 12/2306 输出的 prt，NX10 打不开
+OUT_VERSION = ""
+_NX_RUNJOURNAL = {
+    "10":   (r"D:\Program Files\Siemens\NX 10.0\UGII\run_journal.exe",
+             r"C:\Program Files\Siemens\NX 10.0\UGII\run_journal.exe"),
+    "12":   (r"C:\Program Files\Siemens\NX 12.0\NXBIN\run_journal.exe",
+             r"D:\Program Files\Siemens\NX 12.0\NXBIN\run_journal.exe"),
+    "2306": (r"D:\Program Files\Siemens\NX2306\NXBIN\run_journal.exe",
+             r"C:\Program Files\Siemens\NX2306\NXBIN\run_journal.exe"),
+}
 _pos = []
 _i = 0
 while _i < len(ARGS):
@@ -164,6 +177,10 @@ while _i < len(ARGS):
         USE_2306 = True
         _FORCE_2306 = True
         _i += 1
+    elif a == "-v" and _i + 1 < len(ARGS):
+        # ★ 自选输出 prt 版本：10 / 12 / 2306
+        OUT_VERSION = str(ARGS[_i + 1]).strip()
+        _i += 2
     else:
         _pos.append(a)
         _i += 1
@@ -662,12 +679,21 @@ def convert_step_via_2306(step_path, stage_dir, idx):
     except Exception as e:
         return None, "写 JOB 失败: %s" % str(e)[:100]
 
-    env = dict(os.environ)
+    # ★★ 白名单最小环境（同 resave_to_version）：绝不继承 bat 主控 NX10 的 UGII_*
+    _bindir = os.path.dirname(rj)
+    _nxroot = os.path.dirname(_bindir)
+    env = {}
+    for _k in ("SystemRoot", "TEMP", "TMP", "USERPROFILE", "HOMEPATH",
+               "COMPUTERNAME", "USERNAME", "NUMBER_OF_PROCESSORS",
+               "SYSTEMDRIVE", "COMSPEC", "WINDIR"):
+        if _k in os.environ:
+            env[_k] = os.environ[_k]
     env["XT2PRT_JOB_FILE"] = job
-    lic = env.get("SPLM_LICENSE_SERVER", "")
-    if not lic:
-        env["SPLM_LICENSE_SERVER"] = (r"C:\Program Files (x86)\CAP NX License Servers Lite"
-                                      r"\licence.dat")
+    env["SPLM_LICENSE_SERVER"] = (r"C:\Program Files (x86)\CAP NX License Servers Lite"
+                                  r"\licence.dat")
+    # ★ 不设 UGII_*，让 NX2306 自己探测（设了反而加载错 DLL）
+    env["PATH"] = (_bindir + os.pathsep + os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32")
+                   + os.pathsep + os.path.join(os.environ.get("SystemRoot", "C:\\Windows")))
     child_log = os.path.join(_LOGDIR, "nx2306_child_log.txt")
 
     try:
@@ -710,63 +736,6 @@ def convert_step_via_2306(step_path, stage_dir, idx):
     except Exception:
         pass
     return dst, "OK %.2f MB" % (os.path.getsize(dst) / 1048576.0)
-
-
-def sew_sheets(part, tag=""):
-    """把 part 里的散面片体缝合成整块。返回 (缝合前片体数, 缝合后片体数, 缝后最大面数)"""
-    if not SEW_ENABLE:
-        return 0, 0, 0
-    try:
-        sheets = [b for b in list(part.Bodies) if not bool(b.IsSolidBody)]
-    except Exception:
-        return 0, 0, 0
-    n0 = len(sheets)
-    if n0 < _SEW_MIN_SHEETS:
-        return n0, n0, 0
-    try:
-        s.Parts.SetWork(part)
-    except Exception:
-        pass
-    try:
-        sheets.sort(key=lambda x: len(list(x.GetFaces())))
-    except Exception:
-        pass
-    builder = None
-    try:
-        builder = part.Features.CreateSewBuilder(NXOpen.Features.Feature.Null)
-        builder.Type = NXOpen.Features.SewBuilderTypes.Sheet
-        builder.Tolerance = _SEW_TOL
-        try:
-            builder.OutputMultipleSheets = True    # 允许缝不成一整块（不整块报错）
-        except Exception:
-            pass
-        builder.TargetBodies.Add(sheets[-1])      # 面数最多的当目标
-        for x in sheets[:-1]:
-            try:
-                builder.ToolBodies.Add(x)
-            except Exception:
-                pass
-        builder.CommitFeature()
-    except Exception as e:
-        w("  ⚠️ 缝合失败（prt 仍可用，只是散面还在）: %s" % str(e)[:140])
-        return n0, n0, 0
-    finally:
-        if builder is not None:
-            try:
-                builder.Destroy()
-            except Exception:
-                pass
-    try:
-        left = [b for b in list(part.Bodies) if not bool(b.IsSolidBody)]
-    except Exception:
-        left = []
-    big = 0
-    for b in left:
-        try:
-            big = max(big, len(list(b.GetFaces())))
-        except Exception:
-            pass
-    return n0, len(left), big
 
 
 # ---------------------------------------------------------------- 单文件转换
@@ -975,6 +944,10 @@ def convert_one(src, out_name, out_dir, idx):
             out_prt = final_prt
         if not os.path.exists(out_prt):
             raise RuntimeError("转换结束但没有生成 prt")
+
+        # ★ 自选输出版本（2026-12-07）：
+        #   版本由 bat 的 -v 参数决定【用哪个 NX 直接跑本脚本】，本脚本只记录标签。
+        #   ⚠️ 不要试图在本进程内用子进程转存：NX10 持有单座许可，子进程会加载错 DLL 崩溃。
         w("  输出: %s (%d KB)" % (out_prt, os.path.getsize(out_prt) // 1024))
         return True
     except SystemExit:
