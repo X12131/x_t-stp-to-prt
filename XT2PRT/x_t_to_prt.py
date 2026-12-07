@@ -679,7 +679,7 @@ def convert_step_via_2306(step_path, stage_dir, idx):
     except Exception as e:
         return None, "写 JOB 失败: %s" % str(e)[:100]
 
-    # ★★ 白名单最小环境（同 resave_to_version）：绝不继承 bat 主控 NX10 的 UGII_*
+    # ★★ 白名单最小环境：绝不继承 bat 主控 NX10 的 UGII_*
     _bindir = os.path.dirname(rj)
     _nxroot = os.path.dirname(_bindir)
     env = {}
