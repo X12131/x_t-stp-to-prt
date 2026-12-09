@@ -25,7 +25,11 @@ x_t_to_prt.py —— 模架 3D 外部转换（NX 10.0 基准 · 支持批量）
   ⚠️ run_journal 会丢掉空字符串参数，占位空参不可用，指定名字/目录必须用 -n/-o
 
 逻辑：
-  1. x_t  → 新建 prt（毫米）+ ufs.Ps.ImportData + 保存
+  1. x_t  → 新建 prt（毫米）+ ufs.Ps.ImportData + 自动散面缝合（2026-12-09）+ 保存
+     ★ x_t 散面缝合：IGES/CATIA 导出的 x_t 常把每个面留成独立片体
+       （实测 CARCASSE D54：2572 片体、每个只 1 面），导入后自动 Sew
+       （tol 0.01, Sheet 模式）→ 57 实体 + 53 片，面面相连。
+       -nosew 可关闭。残留在日志报数。
      step → ★ 优先 NX2306 通道（2026-11-20 新增，默认开启）：
             子进程调 NX2306 导入 STEP（实体完整）→ ParasolidExporter 导出
             V27 x_t（Ps270Nx100 = NX10 内核）→ NX10 ImportData → 存 prt。
@@ -738,6 +742,63 @@ def convert_step_via_2306(step_path, stage_dir, idx):
     return dst, "OK %.2f MB" % (os.path.getsize(dst) / 1048576.0)
 
 
+def sew_sheets(part, tag=""):
+    """把 part 里的散面片体缝合成整块。返回 (缝合前片体数, 缝合后片体数, 缝后最大面数)"""
+    if not SEW_ENABLE:
+        return 0, 0, 0
+    try:
+        sheets = [b for b in list(part.Bodies) if not bool(b.IsSolidBody)]
+    except Exception:
+        return 0, 0, 0
+    n0 = len(sheets)
+    if n0 < _SEW_MIN_SHEETS:
+        return n0, n0, 0
+    try:
+        s.Parts.SetWork(part)
+    except Exception:
+        pass
+    try:
+        sheets.sort(key=lambda x: len(list(x.GetFaces())))
+    except Exception:
+        pass
+    builder = None
+    try:
+        builder = part.Features.CreateSewBuilder(NXOpen.Features.Feature.Null)
+        builder.Type = NXOpen.Features.SewBuilderTypes.Sheet
+        builder.Tolerance = _SEW_TOL
+        try:
+            builder.OutputMultipleSheets = True    # 允许缝不成一整块（不整块报错）
+        except Exception:
+            pass
+        builder.TargetBodies.Add(sheets[-1])      # 面数最多的当目标
+        for x in sheets[:-1]:
+            try:
+                builder.ToolBodies.Add(x)
+            except Exception:
+                pass
+        builder.CommitFeature()
+    except Exception as e:
+        w("  ⚠️ 缝合失败（prt 仍可用，只是散面还在）: %s" % str(e)[:140])
+        return n0, n0, 0
+    finally:
+        if builder is not None:
+            try:
+                builder.Destroy()
+            except Exception:
+                pass
+    try:
+        left = [b for b in list(part.Bodies) if not bool(b.IsSolidBody)]
+    except Exception:
+        left = []
+    big = 0
+    for b in left:
+        try:
+            big = max(big, len(list(b.GetFaces())))
+        except Exception:
+            pass
+    return n0, len(left), big
+
+
 # ---------------------------------------------------------------- 单文件转换
 def convert_one(src, out_name, out_dir, idx):
     """转单个文件 → True/False。x_t=NewDisplay+ImportData；step=OpenBaseDisplay+SaveAs"""
@@ -806,6 +867,15 @@ def convert_one(src, out_name, out_dir, idx):
                     raise RuntimeError("Part.Units 里找不到毫米单位")
                 newpart = s.Parts.NewDisplay(out_prt, units)
                 ufs.Ps.ImportData(import_path)          # ★ Parasolid 导入
+                # ★ 散面缝合（2026-12-09 新增）：IGES/CATIA 导出的 x_t 常把每个面
+                #   留成独立片体（实测 CARCASSE D54：2572 片体、每个只 1 面）。
+                #   缝合后 2572 → 57 实体 + 53 片，面面相连。
+                _n0, _n1, _big = sew_sheets(newpart, "x_t")
+                if _n0 >= _SEW_MIN_SHEETS:
+                    w("  · x_t 散面缝合：片体 %d → %d（最大一块 %d 面）"
+                      % (_n0, _n1, _big))
+                    if _n1:
+                        w("    ⚠️ 仍有 %d 个片体缝不上（源 IGES 裁剪面缺陷）" % _n1)
                 bodies = list(newpart.Bodies)
                 n_solid = count_solid(bodies)
                 # ★ 包围盒必须在 close_all() 之前算（Tag 失效问题），x_t 分支以前漏了
