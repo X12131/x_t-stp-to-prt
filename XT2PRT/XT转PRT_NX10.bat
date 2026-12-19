@@ -3,9 +3,9 @@ rem ★ PATH 表 System32：chcp/findstr/more/tasklist 在 System32，
 rem   现 PATH 不完时时（关后任务　部后起之关本考效，更根了内天手，本贽公所、
 if not defined SystemRoot set "SystemRoot=C:\Windows"
 set "PATH=%SystemRoot%\System32;%SystemRoot%;%PATH%"
-title XT/STP 转 PRT（NX10 基准·便携·实时进度）
+title XT/STP 转 PRT（STEP优先NX2306·便携·实时进度）
 rem ============================================================
-rem  XT/STP 转 PRT（NX10 基准·便携·实时进度版）
+rem  XT/STP 转 PRT（STEP优先NX2306→V27→NX10，无则降级NX10+Sew）
 rem  把 x_t / step / stp 文件（或一整个文件夹）拖到本文件图标上。
 rem  · 拖文件夹 = 递归转里面全部 3D，默认按文件本名输出
 rem  · 用 NX10 转换，转出的 prt 在 NX10 / NX11 / NX12 / NX2306 都能打开
@@ -56,6 +56,26 @@ if not defined PASSARGS (
   exit /b 1
 )
 :haveargs
+rem ---------- 自选输出版本 -v 10|12|2306（默认 10 保持兼容）----------
+set "TARGET_NXDIR="
+set "TARGET_RJDIR="
+set "TARGET_TAG="
+echo %PASSARGS%| findstr /I /C:"-v 12" >nul 2>&1
+if not errorlevel 1 (
+  set "TARGET_TAG=12"
+  if exist "C:\Program Files\Siemens\NX 12.0\NXBIN\run_journal.exe" set "TARGET_NXDIR=C:\Program Files\Siemens\NX 12.0"
+  if exist "D:\Program Files\Siemens\NX 12.0\NXBIN\run_journal.exe" set "TARGET_NXDIR=D:\Program Files\Siemens\NX 12.0"
+)
+echo %PASSARGS%| findstr /I /C:"-v 2306" >nul 2>&1
+if not errorlevel 1 (
+  set "TARGET_TAG=2306"
+  if exist "D:\Program Files\Siemens\NX2306\NXBIN\run_journal.exe" set "TARGET_NXDIR=D:\Program Files\Siemens\NX2306"
+)
+if defined TARGET_TAG if not defined TARGET_NXDIR (
+  echo [错误] 找不到 NX%TARGET_TAG%，无法按所选版本输出
+  pause
+  exit /b 1
+)
 
 rem ---------- 0. 清理模式短路（-cleanstep / -cleanup 不需要 NX）----------
 rem   这两个动作只搬文件、不碰 NX。走正常流程会：探测校验 NX 安装（无意义）、
@@ -117,6 +137,13 @@ if not defined RJDIR (
   exit /b 1
 )
 echo %RJDIR%| findstr /I /C:"NX 10.0" >nul || echo [警告] 本机没装 NX10，改用 %NXDIR% 转换，旧版本可能打不开结果。
+echo.
+echo [通道] STEP/STP 优先 NX2306 转出完整实体（找不到则自动降级 NX10+Sew）
+set "NX2306RJ="
+if exist "D:\Program Files\Siemens\NX2306\NXBIN\run_journal.exe" set "NX2306RJ=D:\Program Files\Siemens\NX2306\NXBIN\run_journal.exe"
+if not defined NX2306RJ if exist "C:\Program Files\Siemens\NX2306\NXBIN\run_journal.exe" set "NX2306RJ=C:\Program Files\Siemens\NX2306\NXBIN\run_journal.exe"
+if defined NX2306RJ (echo         检测到 NX2306: %NX2306RJ%) else (echo         未检测到 NX2306, 将走 NX10 降级通道)
+
 
 rem ---------- 3. 许可证（仅供本机没配置时兜底，没参数才改默认）----------
 if not defined SPLM_LICENSE_SERVER if exist "C:\Program Files (x86)\CAP NX License Servers Lite\licence.dat" set "SPLM_LICENSE_SERVER=C:\Program Files (x86)\CAP NX License Servers Lite\licence.dat"
@@ -131,13 +158,18 @@ if not errorlevel 1 (
 )
 
 rem ---------- 4. 运行（后台启动 + 每 2 秒滚动回显日志新增行）----------
+rem 若选了输出版本，切换到那个 NX 的环境直接跑整个转换
+if defined TARGET_NXDIR set "NXDIR=%TARGET_NXDIR%"
+if defined TARGET_NXDIR if exist "%TARGET_NXDIR%\UGII\run_journal.exe" set "RJDIR=%TARGET_NXDIR%\UGII"
+if defined TARGET_NXDIR if exist "%TARGET_NXDIR%\NXBIN\run_journal.exe" set "RJDIR=%TARGET_NXDIR%\NXBIN"
+if defined TARGET_TAG echo 输出版本: NX%TARGET_TAG%
 set "UGII_BASE_DIR=%NXDIR%"
 set "UGII_ROOT_DIR=%RJDIR%"
 set "PATH=%RJDIR%;%PATH%"
 set "DISPLAY=LOCALPC:0.0"
 cd /d "%RJDIR%"
 echo.
-echo 使用 NX: %NXDIR%
+echo 主控 NX: %NXDIR%（存 prt 用它）
 rem ★ 先删旧日志，防止上一轮的 DONE 残留让进度循环提前退出
 if exist "%LOGC%" del "%LOGC%" >nul 2>&1
 if exist "%TOOLDIR%out\xt_to_prt_log.txt" del "%TOOLDIR%out\xt_to_prt_log.txt" >nul 2>&1
@@ -166,7 +198,10 @@ if %STALL% GEQ 300 (
   taskkill /F /IM run_journal.exe >nul 2>&1
   goto showlog
 )
-if exist "%LOGC%" findstr /C:"DONE" "%LOGC%" >nul 2>&1 if not errorlevel 1 goto finish
+if not exist "%LOGC%" goto nodone
+findstr /C:"DONE" "%LOGC%" >nul 2>&1
+if not errorlevel 1 goto finish
+:nodone
 tasklist /FI "IMAGENAME eq run_journal.exe" 2>nul | find /I "run_journal.exe" >nul 2>&1
 if errorlevel 1 goto died
 goto waitloop
