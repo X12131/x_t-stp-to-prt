@@ -24,7 +24,7 @@ End If
 
 ' 菜单内部名（ASCII，避免注册表编码问题）
 menuName = "XT2PRT_Convert_Version"
-menuText = "Convert to PRT (choose NX version)"
+menuText = "Convert (to PRT / X_T)"
 
 key = "HKCU\Software\Classes\*\shell\" & menuName
 cmd = "wscript.exe """ & vbsPath & """ ""%1"""
