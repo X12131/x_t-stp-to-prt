@@ -52,7 +52,7 @@ If n = 0 Then
 End If
 
 ' --- write the source list as UTF-16 (True = overwrite, True = Unicode) --
-listPath = sh.Environ("TEMP") & "\xt2prt_list.txt"
+listPath = sh.ExpandEnvironmentStrings("%TEMP%") & "\xt2prt_list.txt"
 Set f = fso.CreateTextFile(listPath, True, True)
 For i = 0 To n - 1
     arg = WScript.Arguments(i)

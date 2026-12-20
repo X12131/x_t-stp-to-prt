@@ -109,7 +109,7 @@ If n = 0 Then
 End If
 
 ' --- 写 UTF-16 列表文件 -----------------------------------------------
-listPath = sh.Environ("TEMP") & "\xt2prt_ver_list.txt"
+listPath = sh.ExpandEnvironmentStrings("%TEMP%") & "\xt2prt_ver_list.txt"
 Set f = fso.CreateTextFile(listPath, True, True)
 For i = 0 To n - 1
     arg = WScript.Arguments(i)
