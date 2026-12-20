@@ -29,7 +29,7 @@ set "LOGC=%TOOLDIR%out\xt_to_prt_log_console.txt"
 if not exist "%SCRIPT%" (
   echo [错误] 找不到 %SCRIPT%
   echo 请保持 x_t_to_prt.py 和本 bat 在同一个文件夹里。
-  pause
+if not defined XT2PRT_NOPAUSE pause
   exit /b 1
 )
 
@@ -52,7 +52,7 @@ if not defined PASSARGS (
   echo 用法：把 x_t / step / stp 文件（可多选）或整个文件夹，
   echo       拖到本 bat 的图标上松手即可；也可以双击后粘贴完整路径回车。
   echo 文件名含泰文等特殊字符时，请改拖到"拖到这里转换.vbs"。
-  pause
+if not defined XT2PRT_NOPAUSE pause
   exit /b 1
 )
 :haveargs
@@ -73,7 +73,7 @@ if not errorlevel 1 (
 )
 if defined TARGET_TAG if not defined TARGET_NXDIR (
   echo [错误] 找不到 NX%TARGET_TAG%，无法按所选版本输出
-  pause
+if not defined XT2PRT_NOPAUSE pause
   exit /b 1
 )
 
@@ -92,7 +92,7 @@ where py.exe >nul 2>&1
 if not errorlevel 1 goto clean_with_py
 echo [错误] 未找到 python.exe / py.exe，无法执行清理。
 echo        可手工把 1.prt、2.prt、Assem1.prt 这类文件移到 _旧版本 文件夹。
-pause
+if not defined XT2PRT_NOPAUSE pause
 exit /b 1
 :clean_with_python
 python.exe "%SCRIPT%" %PASSARGS%
@@ -101,7 +101,7 @@ goto clean_done
 py.exe "%SCRIPT%" %PASSARGS%
 :clean_done
 echo.
-pause
+if not defined XT2PRT_NOPAUSE pause
 exit /b 0
 :not_cleanmode
 
@@ -123,7 +123,7 @@ if not defined NXDIR (
   echo [错误] 本机没有找到 NX10。
   echo 请新建"NX10路径.txt"，第一行写 NX10 安装根目录（例如
   echo D:\Program Files\Siemens\NX 10.0），放在本 bat 旁边即可。
-  pause
+if not defined XT2PRT_NOPAUSE pause
   exit /b 1
 )
 
@@ -133,7 +133,7 @@ if exist "%NXDIR%\UGII\run_journal.exe" set "RJDIR=%NXDIR%\UGII"
 if not defined RJDIR if exist "%NXDIR%\NXBIN\run_journal.exe" set "RJDIR=%NXDIR%\NXBIN"
 if not defined RJDIR (
   echo [错误] 在 %NXDIR% 里没有找到 run_journal.exe
-  pause
+if not defined XT2PRT_NOPAUSE pause
   exit /b 1
 )
 echo %RJDIR%| findstr /I /C:"NX 10.0" >nul || echo [警告] 本机没装 NX10，改用 %NXDIR% 转换，旧版本可能打不开结果。
@@ -222,4 +222,4 @@ taskkill /F /IM run_journal.exe >nul 2>&1
 echo.
 echo ====== 转换完成，详细日志: out\xt_to_prt_log.txt ======
 echo 日志末尾是 DONE = 全部成功；DONE(FAIL) = 有失败项。
-pause
+if not defined XT2PRT_NOPAUSE pause

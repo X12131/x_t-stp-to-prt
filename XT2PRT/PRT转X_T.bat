@@ -21,13 +21,13 @@ rem ---------- 1. 找 NX10（主控）----------
 for %%D in (D C E F) do if exist "%%D:\Program Files\Siemens\NX 10.0\UGII\run_journal.exe" set "NX10DIR=%%D:\Program Files\Siemens\NX 10.0"
 if not defined NX10DIR (
   echo [错误] 找不到 NX10，无法导出 V27 x_t。
-  pause
+if not defined XT2PRT_NOPAUSE pause
   exit /b 1
 )
 set "RJ10=%NX10DIR%\UGII\run_journal.exe"
 if not exist "%SCRIPT%" (
   echo [错误] 找不到 %SCRIPT%
-  pause
+if not defined XT2PRT_NOPAUSE pause
   exit /b 1
 )
 
@@ -55,7 +55,7 @@ goto argloop
 :haveargs
 if not exist "%LISTFILE%" (
   echo [错误] 列表文件不存在: %LISTFILE%
-  pause
+if not defined XT2PRT_NOPAUSE pause
   exit /b 1
 )
 rem ★ 列表交给 Python 自己读（UTF-16，cmd 的 for /f 读不了）
@@ -106,5 +106,5 @@ if exist "%OUT%.ok" (
 :summary
 echo.
 echo ====== 转换结束 ======
-pause
+if not defined XT2PRT_NOPAUSE pause
 exit /b 0
