@@ -6,14 +6,14 @@ Option Explicit
 '  item -> conversion starts immediately, no InputBox confirmation.
 '
 '  Usage: wscript.exe quick_convert.vbs "<file>" <MODE>
-'    MODE: PRT10 | PRT12 | PRT2306 | XT
+'    MODE: PRT10 | PRT12 | PRT2306 | XT | STP
 '
 '  It writes the UTF-16 list file (Unicode safe for Chinese/Thai paths)
 '  then calls the matching .bat with -list. Sets XT2PRT_NOPAUSE=1 so
 '  the bat closes the console window automatically when done.
 ' =====================================================================
 
-Dim fso, sh, toolDir, batPath, xtBatPath, listPath, f, n, mode, arg
+Dim fso, sh, toolDir, batPath, xtBatPath, stpBatPath, listPath, f, n, mode, arg
 Dim vFlag
 
 Set fso = CreateObject("Scripting.FileSystemObject")
@@ -27,9 +27,10 @@ mode = UCase(Trim(WScript.Arguments(1)))
 
 toolDir = fso.GetParentFolderName(WScript.ScriptFullName)
 
-' --- locate the two bat files in the same folder --------------------
+' --- locate the bat files in the same folder ------------------------
 batPath = ""
 xtBatPath = ""
+stpBatPath = ""
 For Each f In fso.GetFolder(toolDir).Files
     If LCase(fso.GetExtensionName(f.Name)) = "bat" Then
         If InStr(1, f.Name, "PRT", vbTextCompare) > 0 And _
@@ -39,6 +40,10 @@ For Each f In fso.GetFolder(toolDir).Files
         End If
         If InStr(1, f.Name, "X_T", vbTextCompare) > 0 Then
             xtBatPath = f.Path
+        End If
+        If InStr(1, f.Name, "STP", vbTextCompare) > 0 And _
+           InStr(1, f.Name, "XT", vbTextCompare) > 0 Then
+            stpBatPath = f.Path
         End If
     End If
 Next
@@ -55,7 +60,10 @@ sh.Environment("PROCESS")("XT2PRT_NOPAUSE") = "1"
 On Error GoTo 0
 
 ' --- run the matching bat -------------------------------------------
-If mode = "XT" Then
+If mode = "STP" Then
+    If stpBatPath = "" Then WScript.Quit 1
+    sh.Run """" & stpBatPath & """ -list """ & listPath & """", 1, True
+ElseIf mode = "XT" Then
     If xtBatPath = "" Then WScript.Quit 1
     sh.Run """" & xtBatPath & """ -list """ & listPath & """", 1, True
 Else

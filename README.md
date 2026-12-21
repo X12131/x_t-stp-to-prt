@@ -45,6 +45,8 @@ NX2306 的探测顺序：环境变量 `NX2306_BASE_DIR` / `UGII_NX2306_BASE` →
 | `XT2PRT/XT转PRT_NX10.bat` | 主入口：把 `.x_t` / `.step` / `.stp` 文件或文件夹拖到这里 |
 | `XT2PRT/拖到这里转换.vbs`、`DragToConvert.vbs` | 路径含中文 / 泰文 / 日文等 Unicode 字符时，改用这个拖放入口 |
 | `XT2PRT/PRT转STP.bat` | 反向转换：拖 `.prt` 文件或文件夹，旁边生成同名 `.stp` |
+| `XT2PRT/XT转STP.bat` | 拖 `.x_t` 文件或文件夹，旁边生成同名 `.stp`（x_t → 临时 prt → STEP214 转换器） |
+| `XT2PRT/xt_to_stp.py` | 转 STP 的 NX10 journal 脚本（导入 x_t + 散面缝合 → step214ug → stp） |
 | `XT2PRT/PRT转X_T.bat` | 拖 `.prt` / `.step` / `.stp` 文件或文件夹，旁边生成同名 `.x_t`（Parasolid V27，最兼容） |
 | `XT2PRT/prt_step_to_xt.py`、`prt_step_stage1.py` | 转 X_T 的两段式脚本（NX2306 打开源 → NX10 导出 V27） |
 | `XT2PRT/整理旧版PRT.bat` | 把历史的 `名称_时分秒.prt` 收进 `_旧版本\` |
@@ -73,14 +75,17 @@ NX2306 的探测顺序：环境变量 `NX2306_BASE_DIR` / `UGII_NX2306_BASE` →
    旁边出同名 `.x_t`。**固定 Parasolid V27，所有 NX 版本都能读**。
    实测 NX2306 直接导会写 V35（NX10 读不了），所以走两段式：
    NX2306 打开源（能读所有版本 prt）→ NX10 导出 V27。
-7. **自选输出版本**（2026-12-07）：双击 `自选版本转换.vbs` 弹菜单，先选转 PRT 还是转 X_T。
+7. **自选输出版本**（2026-12-07）：双击 `自选版本转换.vbs` 弹菜单，先选转 PRT、转 X_T 还是转 STP。
    转 PRT 时再选 NX10/NX12/NX2306。**prt 只向下兼容**：NX10 存的所有版本能开，
    NX12 存的 NX12+ 能开，NX2306 存的只有 NX2306 能开。命令行可用 `-v 12` / `-v 2306` 指定。
 8. **右键菜单**（级联，点一下直接转，不弹窗）：右键任意 3D 文件 →「XT2PRT 转换」→ 直接选
    「转 PRT（NX10 · 通用）」「转 PRT（NX12）」「转 PRT（NX2306）」「转 X_T（V27 · 最兼容）」
-   或「自定义版本（弹菜单）」。转换完自动关窗。安装双击 `安装右键菜单.vbs`
+   「转 STP（x_t → stp）」或「自定义版本（弹菜单）」。转换完自动关窗。安装双击 `安装右键菜单.vbs`
    （当前用户，无需管理员）；卸载用 `卸载右键菜单.vbs`。
    ⚠️ 装过旧版单条菜单的，重新运行一次安装脚本即可自动替换。
+9. **x_t 转 STP**（2026-12-21）：把 `.x_t` 拖到 `XT转STP.bat`，旁边出同名 `.stp`（同名直接覆盖）。
+   两段链路：NX10 导入 x_t（自动散面缝合）→ 临时 prt → NX 自带 STEP214 转换器 → stp
+   （`step214ug.exe` 只认 prt，不能直接吃 x_t）。
 
 命令行参数（可选）：
 

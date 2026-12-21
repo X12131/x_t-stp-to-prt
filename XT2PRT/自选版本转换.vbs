@@ -9,6 +9,7 @@ Option Explicit
 '
 '  第一层：1 = 转 PRT（再选输出 NX 版本）
 '          2 = 转 X_T（固定 Parasolid V27，最兼容）
+'          3 = 转 STP（x_t -> stp）
 '  第二层（仅转 PRT）：1=NX10 / 2=NX12 / 3=NX2306 / 4=兼容
 '
 '  用法：
@@ -16,17 +17,18 @@ Option Explicit
 '    - 右键菜单/命令行带参数 → 弹菜单 → 直接转换这些文件
 ' =====================================================================
 
-Dim fso, sh, toolDir, batPath, xtBatPath, listPath, f, i, arg, n
-Dim choice, vFlag, prompt, msg, isToXt
+Dim fso, sh, toolDir, batPath, xtBatPath, stpBatPath, listPath, f, i, arg, n
+Dim choice, vFlag, prompt, msg, isToXt, isToStp
 
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set sh = CreateObject("WScript.Shell")
 
 toolDir = fso.GetParentFolderName(WScript.ScriptFullName)
 
-' --- 找两个 bat（ASCII 子串匹配，不硬编码中文名）--------------------
+' --- 找 bat（ASCII 子串匹配，不硬编码中文名）--------------------
 batPath = ""
 xtBatPath = ""
+stpBatPath = ""
 For Each f In fso.GetFolder(toolDir).Files
     If LCase(fso.GetExtensionName(f.Name)) = "bat" Then
         If InStr(1, f.Name, "PRT", vbTextCompare) > 0 And _
@@ -36,6 +38,10 @@ For Each f In fso.GetFolder(toolDir).Files
         End If
         If InStr(1, f.Name, "X_T", vbTextCompare) > 0 Then
             xtBatPath = f.Path
+        End If
+        If InStr(1, f.Name, "STP", vbTextCompare) > 0 And _
+           InStr(1, f.Name, "XT", vbTextCompare) > 0 Then
+            stpBatPath = f.Path
         End If
     End If
 Next
@@ -47,8 +53,9 @@ End If
 ' --- 第一层：选转换方向 -----------------------------------------------
 prompt = "Convert to:" & vbCrLf & vbCrLf & _
          "  1 = PRT   (x_t / step / stp -> prt, choose NX version)" & vbCrLf & _
-         "  2 = X_T   (prt / step -> x_t, Parasolid V27, all versions)" & vbCrLf & vbCrLf & _
-         "Enter 1 / 2 (default 1):"
+         "  2 = X_T   (prt / step -> x_t, Parasolid V27, all versions)" & vbCrLf & _
+         "  3 = STP   (x_t -> stp)" & vbCrLf & vbCrLf & _
+         "Enter 1 / 2 / 3 (default 1):"
 
 choice = Trim(InputBox(prompt, "Convert", "1"))
 If choice = "" Then WScript.Quit 0   ' 取消
@@ -59,16 +66,22 @@ If choice = "2" Then
         MsgBox "Cannot find PRT转X_T.bat in:" & vbCrLf & toolDir, vbCritical, "Convert"
         WScript.Quit 1
     End If
+ElseIf choice = "3" Then
+    isToStp = True
+    If stpBatPath = "" Then
+        MsgBox "Cannot find XT转STP.bat in:" & vbCrLf & toolDir, vbCritical, "Convert"
+        WScript.Quit 1
+    End If
 ElseIf choice = "1" Or choice = "" Then
     isToXt = False
 Else
-    MsgBox "Invalid choice: " & choice & vbCrLf & "Please enter 1 or 2.", vbExclamation, "Convert"
+    MsgBox "Invalid choice: " & choice & vbCrLf & "Please enter 1 / 2 / 3.", vbExclamation, "Convert"
     WScript.Quit 1
 End If
 
 ' --- 第二层：转 PRT 时选输出版本 -------------------------------------
 vFlag = ""
-If Not isToXt Then
+If Not isToXt And Not isToStp Then
     prompt = "Select output prt version:" & vbCrLf & vbCrLf & _
              "  1 = NX10     (all NX versions can open, recommended)" & vbCrLf & _
              "  2 = NX12     (NX12 / NX2306 only)" & vbCrLf & _
@@ -92,7 +105,13 @@ End If
 ' --- 参数：无参数时提示 -----------------------------------------------
 n = WScript.Arguments.Count
 If n = 0 Then
-    If isToXt Then
+    If isToStp Then
+        MsgBox "Mode: X_T -> STP" & vbCrLf & vbCrLf & _
+               "Now drag x_t files onto:" & vbCrLf & _
+               "  XT转STP.bat" & vbCrLf & vbCrLf & _
+               "Or right-click a file and use the context menu.", _
+               vbInformation, "Convert"
+    ElseIf isToXt Then
         MsgBox "Mode: PRT/STEP -> X_T (V27)" & vbCrLf & vbCrLf & _
                "Now drag prt / step / stp files onto:" & vbCrLf & _
                "  PRT转X_T.bat" & vbCrLf & vbCrLf & _
@@ -118,7 +137,9 @@ Next
 f.Close
 
 ' --- 调对应 bat -------------------------------------------------------
-If isToXt Then
+If isToStp Then
+    sh.Run """" & stpBatPath & """ -list """ & listPath & """", 1, True
+ElseIf isToXt Then
     sh.Run """" & xtBatPath & """ -list """ & listPath & """", 1, True
 Else
     sh.Run """" & batPath & """ -list """ & listPath & """" & vFlag, 1, True

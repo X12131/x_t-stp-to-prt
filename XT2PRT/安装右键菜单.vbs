@@ -36,8 +36,9 @@ AddItem "01_PRT_NX10", "转 PRT（NX10 · 通用）", quickPath, "PRT10"
 AddItem "02_PRT_NX12", "转 PRT（NX12）", quickPath, "PRT12"
 AddItem "03_PRT_NX2306", "转 PRT（NX2306）", quickPath, "PRT2306"
 AddItem "04_XT_V27", "转 X_T（V27 · 最兼容）", quickPath, "XT"
+AddItem "05_STP_XT", "转 STP（x_t → stp）", quickPath, "STP"
 If fso.FileExists(menuPath) Then
-    AddItem "05_MENU", "自定义版本（弹菜单）...", menuPath, ""
+    AddItem "06_MENU", "自定义版本（弹菜单）...", menuPath, ""
 End If
 
 If Err.Number <> 0 Then
