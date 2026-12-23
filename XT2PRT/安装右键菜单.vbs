@@ -28,9 +28,14 @@ End If
 key = "HKCU\Software\Classes\*\shell\XT2PRT_Convert"
 
 On Error Resume Next
-sh.RegWrite key & "\", "XT2PRT 转换", "REG_SZ"
+' 级联菜单要用 ExtendedSubCommandsKey（值=指向自身路径）；SubCommands 只认内置谓词
+' 父项默认值必须为空（文档要求），先清掉旧版残留
+sh.RegDelete key & "\SubCommands"
+sh.RegDelete key & "\"
+Err.Clear
 sh.RegWrite key & "\MUIVerb", "XT2PRT 转换", "REG_SZ"
-sh.RegWrite key & "\SubCommands", "", "REG_SZ"
+sh.RegWrite key & "\ExtendedSubCommandsKey", "*\shell\XT2PRT_Convert", "REG_SZ"
+Err.Clear
 
 AddItem "01_PRT_NX10", "转 PRT（NX10 · 通用）", quickPath, "PRT10"
 AddItem "02_PRT_NX12", "转 PRT（NX12）", quickPath, "PRT12"
