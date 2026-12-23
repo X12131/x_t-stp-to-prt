@@ -183,7 +183,8 @@ ping -n 3 127.0.0.1 >nul
 set /a TOTAL=0
 if exist "%LOGC%" for /f %%C in ('type "%LOGC%" ^| find /c /v ""') do set /a TOTAL=%%C
 if %TOTAL% GTR %SHOWN% (
-  more +%SHOWN% "%LOGC%"
+  more +%SHOWN% "%LOGC%" > "%TEMP%\xt2prt_chunk.txt"
+  type "%TEMP%\xt2prt_chunk.txt"
   set /a SHOWN=%TOTAL%
   set /a STALL=0
 ) else (
@@ -215,7 +216,8 @@ rem 日志最后几行可能还没写完，再等一拍把尾部补显出来
 ping -n 3 127.0.0.1 >nul
 set /a TOTAL=0
 for /f %%C in ('type "%LOGC%" ^| find /c /v ""') do set /a TOTAL=%%C
-if %TOTAL% GTR %SHOWN% more +%SHOWN% "%LOGC%"
+if %TOTAL% GTR %SHOWN% more +%SHOWN% "%LOGC%" > "%TEMP%\xt2prt_chunk.txt"
+if %TOTAL% GTR %SHOWN% type "%TEMP%\xt2prt_chunk.txt"
 rem ★ 收尾：journal 跑完后 run_journal 常常不自己退出（实测会挂住不放许可），这里强制回收
 taskkill /F /IM run_journal.exe >nul 2>&1
 :showlog

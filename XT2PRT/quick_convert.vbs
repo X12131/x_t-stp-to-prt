@@ -56,7 +56,9 @@ f.Close
 
 ' --- skip the trailing pause in the bat (auto close when done) ------
 On Error Resume Next
-sh.Environment("PROCESS")("XT2PRT_NOPAUSE") = "1"
+Dim envProc
+Set envProc = sh.Environment("PROCESS")
+envProc("XT2PRT_NOPAUSE") = "1"
 On Error GoTo 0
 
 ' --- run the matching bat -------------------------------------------
