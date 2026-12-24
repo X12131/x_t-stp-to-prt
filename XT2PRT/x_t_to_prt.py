@@ -210,7 +210,13 @@ except NameError:
 _LOGDIR = os.path.join(_HERE, "out")
 if not os.path.isdir(_LOGDIR):
     os.makedirs(_LOGDIR)
-LOG = os.path.join(_LOGDIR, "xt_to_prt_log.txt")
+# ★ 并发隔离：bat 可为每次运行指定独立日志路径，避免多个任务互相覆盖/误判 DONE
+LOG = os.environ.get("XT2PRT_LOG") or os.path.join(_LOGDIR, "xt_to_prt_log.txt")
+if os.path.dirname(LOG) and not os.path.isdir(os.path.dirname(LOG)):
+    try:
+        os.makedirs(os.path.dirname(LOG))
+    except Exception:
+        pass
 
 _buf = []
 
@@ -403,7 +409,7 @@ def ascii_stage(path, idx, force=False):
     if not need:
         return path, False
     stage = os.path.join(tempfile.gettempdir(), "xt2prt",
-                         "job_%d_%d" % (int(time.time()), idx))
+                         "job_%d_%d_%d" % (os.getpid(), int(time.time()), idx))
     if not os.path.isdir(stage):
         os.makedirs(stage)
     dst = os.path.join(stage, "src%s" % os.path.splitext(path)[1])
@@ -665,7 +671,7 @@ def convert_step_via_2306(step_path, stage_dir, idx):
         return None, "缺 step2306_to_x_t.py"
 
     work = stage_dir or tempfile.gettempdir()
-    base = "v27_%d_%d" % (int(time.time()), idx)
+    base = "v27_%d_%d_%d" % (os.getpid(), int(time.time()), idx)
     dst = os.path.join(work, base + ".x_t")
     job = os.path.join(work, base + ".job.txt")
     flag = dst + ".ok"
@@ -698,7 +704,7 @@ def convert_step_via_2306(step_path, stage_dir, idx):
     # ★ 不设 UGII_*，让 NX2306 自己探测（设了反而加载错 DLL）
     env["PATH"] = (_bindir + os.pathsep + os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32")
                    + os.pathsep + os.path.join(os.environ.get("SystemRoot", "C:\\Windows")))
-    child_log = os.path.join(_LOGDIR, "nx2306_child_log.txt")
+    child_log = os.path.join(_LOGDIR, "nx2306_child_log_%d.log" % os.getpid())
 
     try:
         import subprocess
@@ -842,7 +848,7 @@ def convert_one(src, out_name, out_dir, idx):
             tmpdir = os.path.join(tempfile.gettempdir(), "xt2prt")
             if not os.path.isdir(tmpdir):
                 os.makedirs(tmpdir)
-            out_prt = os.path.join(tmpdir, "dst_%d_%d.prt" % (int(time.time()), idx))
+            out_prt = os.path.join(tmpdir, "dst_%d_%d_%d.prt" % (os.getpid(), int(time.time()), idx))
             w("  ⚠️ 输出路径含中文 → 先存 ASCII 临时路径")
 
         # ★ STEP 用独立子目录隔离，产物和源都在里面，转完整个目录删掉。
@@ -944,7 +950,7 @@ def convert_one(src, out_name, out_dir, idx):
                         # ⚠️ 顺序铁律：必须在 close_all() 之前导出！
                         #    close_all 会把组件 part 一起关掉，body Tag 立刻失效
                         xt_tmp = os.path.join(stage_dir or tempfile.gettempdir(),
-                                              "merge_%d_%d.x_t" % (int(time.time()), idx))
+                                              "merge_%d_%d_%d.x_t" % (os.getpid(), int(time.time()), idx))
                         ufs.Ps.ExportData(comp_tags, xt_tmp)
                         close_all()                       # 此时组件已导出，可安全关闭
                         newp2 = s.Parts.NewDisplay(out_prt, _mm_units())

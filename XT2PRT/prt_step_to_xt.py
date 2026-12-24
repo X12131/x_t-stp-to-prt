@@ -49,8 +49,23 @@ try:
     NXVER = str(s.GetEnvironmentVariableValue("UGII_VERSION"))
 except Exception:
     NXVER = "?"
-LOG = os.path.join(OUT, "prt_step_to_xt.txt")
+LOG = os.environ.get("XT2PRT_XT_LOG") or os.path.join(OUT, "prt_step_to_xt.txt")
+if os.path.dirname(LOG) and not os.path.isdir(os.path.dirname(LOG)):
+    try:
+        os.makedirs(os.path.dirname(LOG))
+    except Exception:
+        pass
 _f = open(LOG, "w", encoding="utf-8", errors="replace")
+
+
+def close_all():
+    try:
+        s.Parts.CloseAll(NXOpen.BasePart.CloseModified.CloseModified)
+    except Exception:
+        try:
+            NXOpen.UF.UFSession.GetUFSession().Part.CloseAll()
+        except Exception:
+            pass
 
 
 def w(m):
@@ -134,78 +149,100 @@ def stage1(src, tmp_xt):
 
 def convert_one(src, dst):
     w("--- 转换: %s" % src)
+    # ★ 先清旧 .ok 标记，避免上次残留让失败被误判成功
+    try:
+        if os.path.isfile(dst + ".ok"):
+            os.remove(dst + ".ok")
+    except Exception:
+        pass
     if not os.path.isfile(src):
         w("!! 源不存在: %s" % src)
         return
     w("src %.2f MB" % (os.path.getsize(src) / 1048576.0))
 
-    tmp_xt = os.path.join(os.environ.get("TEMP", "."), "xt2prt",
-                          "stage1_%d.x_t" % int(time.time() * 1000))
-    # 阶段1
-    if not stage1(src, tmp_xt):
-        return
-
-    # 阶段2：NX10 读入临时 x_t → 导出 V27
-    ufs = NXOpen.UF.UFSession.GetUFSession()
-    dst_prt = os.path.join(OUT, "_xt2xt.prt")
-    if os.path.isfile(dst_prt):
-        os.remove(dst_prt)
-    p = s.Parts.NewDisplay(dst_prt, NXOpen.Part.Units.Millimeters)
-    ufs.Ps.ImportData(tmp_xt)
-    bs = list(p.Bodies)
-    solid = sum(1 for b in bs if bool(b.IsSolidBody))
-    w("阶段2 读入 bodies=%d solid=%d" % (len(bs), solid))
-    if not bs:
-        w("!! 无实体")
-        return
-
-    # ⚠️ UF 吃 char*：输出路径含中文会报 "UTF8 data detected"，
-    #    必须先存 ASCII 临时路径，再 shutil.move 回目标（同盘秒级）
-    final_dst = dst
-    if not is_ascii(dst):
-        import tempfile
-        wd = os.path.join(tempfile.gettempdir(), "xt2prt")
-        if not os.path.isdir(wd):
-            os.makedirs(wd)
-        dst = os.path.join(wd, "v27out_%d.x_t" % int(time.time() * 1000))
-        w("输出路径含非ASCII → 先存临时: %s" % dst)
-    if os.path.isfile(dst):
-        os.remove(dst)
-    t0 = time.time()
-    ufs.Ps.ExportData([b.Tag for b in bs], dst)
-    w("V27 ExportData %.1fs" % (time.time() - t0))
-    if not os.path.isfile(dst):
-        w("!! 最终 x_t 未生成")
-        return
-    if dst != final_dst:
+    wd_tmp = os.path.join(os.environ.get("TEMP", "."), "xt2prt")
+    if not os.path.isdir(wd_tmp):
         try:
-            if os.path.isfile(final_dst):
-                os.remove(final_dst)
-            import shutil
-            shutil.move(dst, final_dst)
-            dst = final_dst
-        except Exception as e:
-            w("!! 搬回目标失败: %s" % str(e)[:120])
-            return
-    w("最终产物 %.2f MB" % (os.path.getsize(dst) / 1048576.0))
-    import re
-    with open(dst, "rb") as f:
-        head = f.read(2000)
-    m = re.search(rb"version\s+(\d+)", head)
-    w("Parasolid version = %s" % (m.group(1).decode() if m else "?"))
-
-    # 清理
-    for pth in (tmp_xt, tmp_xt + ".ok", dst_prt):
-        try:
-            if os.path.isfile(pth):
-                os.remove(pth)
+            os.makedirs(wd_tmp)
         except Exception:
             pass
+    tmp_xt = os.path.join(wd_tmp,
+                          "stage1_%d_%d.x_t" % (os.getpid(), int(time.time() * 1000)))
+    # ★ 按进程 PID 隔离中转 prt：批量连转或并发跑时，不能共用一个文件名且不关 part
+    dst_prt = os.path.join(OUT, "_xt2xt_%d.prt" % os.getpid())
+    dst_ok = False
+    final_dst = dst
     try:
-        with open(dst + ".ok", "w") as f:
-            f.write("OK %d solids V27 by NX10\n" % solid)
-    except Exception:
-        pass
+        # 阶段1
+        if not stage1(src, tmp_xt):
+            return
+
+        # 阶段2：NX10 读入临时 x_t → 导出 V27
+        ufs = NXOpen.UF.UFSession.GetUFSession()
+        if os.path.isfile(dst_prt):
+            os.remove(dst_prt)
+        p = s.Parts.NewDisplay(dst_prt, NXOpen.Part.Units.Millimeters)
+        ufs.Ps.ImportData(tmp_xt)
+        bs = list(p.Bodies)
+        solid = sum(1 for b in bs if bool(b.IsSolidBody))
+        w("阶段2 读入 bodies=%d solid=%d" % (len(bs), solid))
+        if not bs:
+            w("!! 无实体")
+            return
+
+        # ⚠️ UF 吃 char*：输出路径含中文会报 "UTF8 data detected"，
+        #    必须先存 ASCII 临时路径，再 shutil.move 回目标（同盘秒级）
+        if not is_ascii(dst):
+            import tempfile
+            wd = os.path.join(tempfile.gettempdir(), "xt2prt")
+            if not os.path.isdir(wd):
+                os.makedirs(wd)
+            dst = os.path.join(wd, "v27out_%d_%d.x_t" % (os.getpid(), int(time.time() * 1000)))
+            w("输出路径含非ASCII → 先存临时: %s" % dst)
+        if os.path.isfile(dst):
+            os.remove(dst)
+        t0 = time.time()
+        ufs.Ps.ExportData([b.Tag for b in bs], dst)
+        w("V27 ExportData %.1fs" % (time.time() - t0))
+        # ★ 导出完立即关闭 part，下一批文件才能安全复用中转路径
+        close_all()
+        if not os.path.isfile(dst):
+            w("!! 最终 x_t 未生成")
+            return
+        if dst != final_dst:
+            try:
+                if os.path.isfile(final_dst):
+                    os.remove(final_dst)
+                import shutil
+                shutil.move(dst, final_dst)
+                dst = final_dst
+            except Exception as e:
+                w("!! 搬回目标失败: %s" % str(e)[:120])
+                return
+        w("最终产物 %.2f MB" % (os.path.getsize(dst) / 1048576.0))
+        import re
+        with open(dst, "rb") as f:
+            head = f.read(2000)
+        m = re.search(rb"version\s+(\d+)", head)
+        w("Parasolid version = %s" % (m.group(1).decode() if m else "?"))
+        dst_ok = True
+    except Exception as e:
+        w("!! convert_one 异常: %s" % str(e)[:180])
+        w(traceback.format_exc()[:600])
+    finally:
+        close_all()
+        for pth in (tmp_xt, tmp_xt + ".ok", dst_prt):
+            try:
+                if os.path.isfile(pth):
+                    os.remove(pth)
+            except Exception:
+                pass
+    if dst_ok and os.path.isfile(dst):
+        try:
+            with open(dst + ".ok", "w") as f:
+                f.write("OK %d solids V27 by NX10\n" % solid)
+        except Exception:
+            pass
 
 
 def read_utf16_list(path):

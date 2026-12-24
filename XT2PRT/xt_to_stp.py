@@ -32,8 +32,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "out")
 if not os.path.isdir(OUT):
     os.makedirs(OUT)
-LOG = os.path.join(OUT, "xt_to_stp_log.txt")
-LOGC = os.path.join(OUT, "xt_to_stp_console.txt")
+LOG = os.environ.get("XT2PRT_STP_LOG") or os.path.join(OUT, "xt_to_stp_log.txt")
+LOGC = os.environ.get("XT2PRT_STP_LOGC") or os.path.join(OUT, "xt_to_stp_console.txt")
+for _ld in (os.path.dirname(LOG), os.path.dirname(LOGC)):
+    if _ld and not os.path.isdir(_ld):
+        try:
+            os.makedirs(_ld)
+        except Exception:
+            pass
 
 _buf = []
 
@@ -214,7 +220,7 @@ def convert_one(src, idx):
 
     # 全程在 ASCII 临时目录工作（UF/step214ug 都吃 char*，中文路径易出问题）
     work = os.path.join(os.environ.get("TEMP", "."), "xt2prt",
-                        "xt2stp_%d_%d" % (int(time.time()), idx))
+                        "xt2stp_%d_%d_%d" % (os.getpid(), int(time.time()), idx))
     if not os.path.isdir(work):
         os.makedirs(work)
     staged = os.path.join(work, "src.x_t")
