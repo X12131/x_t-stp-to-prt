@@ -92,7 +92,7 @@ Err.Clear
 On Error GoTo 0
 
 ' --- 6) Worker loop ---------------------------------------------------
-Dim emptyChecks, ln, content, reqs, rpath
+Dim ln, content, reqs, rpath
 emptyChecks = 0
 On Error Resume Next
 Do
