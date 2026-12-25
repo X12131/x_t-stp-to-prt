@@ -64,8 +64,12 @@ if ARGS and ARGS[0] == "-args":
     ARGS = ARGS[1:]
 
 LIST_FILE = ""
+QUEUE_DIR = ""
 if ARGS and ARGS[0] == "-list" and len(ARGS) > 1:
     LIST_FILE = ARGS[1]
+    ARGS = []
+elif ARGS and ARGS[0] == "-queue" and len(ARGS) > 1:
+    QUEUE_DIR = ARGS[1]
     ARGS = []
 
 s = NXOpen.Session.GetSession()
@@ -334,6 +338,51 @@ def main():
                            sys.version.split()[0]))
     except Exception:
         pass
+
+    if QUEUE_DIR:
+        # ★ 单窗口队列：同一进程持续消费 .req，批次小结不含 DONE，最后才写 DONE
+        import glob
+        if not os.path.isdir(QUEUE_DIR):
+            try:
+                os.makedirs(QUEUE_DIR)
+            except Exception:
+                pass
+        w("队列模式启动: %s（空闲约 6 秒自动关窗）" % QUEUE_DIR)
+        total_ok = 0
+        idle_ticks = 0
+        batch_no = 0
+        while True:
+            files = []
+            for rp in sorted(glob.glob(os.path.join(QUEUE_DIR, "*.req"))):
+                for p in read_utf16_list(rp):
+                    if p not in files:
+                        files.append(p)
+                try:
+                    os.remove(rp)
+                except Exception:
+                    pass
+            inputs = collect_inputs(files) if files else []
+            if inputs:
+                batch_no += 1
+                idle_ticks = 0
+                ok = fail = 0
+                for i, src in enumerate(inputs, 1):
+                    if convert_one(src, i):
+                        ok += 1
+                    else:
+                        fail += 1
+                total_ok += ok
+                w("==== 第%d批小结: 成功 %d / 失败 %d ====" % (batch_no, ok, fail))
+            else:
+                idle_ticks += 1
+                if idle_ticks == 1:
+                    w("· 等待追加任务（6 秒内无新文件自动关窗）...")
+                if idle_ticks >= 4:
+                    break
+            time.sleep(1.5)
+        w("==== 队列全部结束: 成功 %d ====" % total_ok)
+        w("DONE" if total_ok else "DONE(FAIL)")
+        return
 
     if LIST_FILE:
         w("list=%s" % LIST_FILE)

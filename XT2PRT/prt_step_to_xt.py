@@ -40,8 +40,12 @@ if ARGS and ARGS[0] == "-args":
 #   ⚠️ 不能在 bat 层用 for /f 读 UTF-16（cmd 不支持）
 #   ⚠️ run_journal 把 -list 当自己的开关 → 必须写成 -args -list <path>
 LIST_FILE = ""
+QUEUE_DIR = ""
 if ARGS and ARGS[0] == "-list" and len(ARGS) > 1:
     LIST_FILE = ARGS[1]
+    ARGS = []
+elif ARGS and ARGS[0] == "-queue" and len(ARGS) > 1:
+    QUEUE_DIR = ARGS[1]
     ARGS = []
 
 s = NXOpen.Session.GetSession()
@@ -263,6 +267,49 @@ def main():
     w("=== prt/step → V27 x_t ===")
     w("time: %s" % time.strftime("%Y-%m-%d %H:%M:%S"))
     w("NX=%s py=%s" % (NXVER, sys.version.split()[0]))
+    if QUEUE_DIR:
+        import glob
+        if not os.path.isdir(QUEUE_DIR):
+            try:
+                os.makedirs(QUEUE_DIR)
+            except Exception:
+                pass
+        w("队列模式启动: %s（空闲约 6 秒自动结束）" % QUEUE_DIR)
+        idle_ticks = 0
+        batch_no = 0
+        while True:
+            files = []
+            for rp in sorted(glob.glob(os.path.join(QUEUE_DIR, "*.req"))):
+                for p in read_utf16_list(rp):
+                    if p not in files:
+                        files.append(p)
+                try:
+                    os.remove(rp)
+                except Exception:
+                    pass
+            valid = []
+            for fp in files:
+                if os.path.isfile(fp) and os.path.splitext(fp)[1].lower() in (".prt", ".step", ".stp"):
+                    valid.append(fp)
+            if valid:
+                batch_no += 1
+                idle_ticks = 0
+                for fp in valid:
+                    out_x = os.path.splitext(fp)[0] + ".x_t"
+                    convert_one(fp, out_x)
+                    if os.path.isfile(out_x + ".ok"):
+                        try:
+                            os.remove(out_x + ".ok")
+                        except Exception:
+                            pass
+                w("第%d批完成（共 %d 个）" % (batch_no, len(valid)))
+            else:
+                idle_ticks += 1
+                if idle_ticks >= 4:
+                    break
+            time.sleep(1.5)
+        w("队列全部处理完毕")
+        return
     if LIST_FILE:
         w("list=%s" % LIST_FILE)
         files = read_utf16_list(LIST_FILE)

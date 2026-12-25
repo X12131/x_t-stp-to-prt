@@ -38,6 +38,10 @@ if /i "%~1"=="-list" (
   set "LISTFILE=%~2"
   goto haveargs
 )
+if /i "%~1"=="-queue" (
+  set "QDIR=%~2"
+  goto queueargs
+)
 if "%~1"=="" (
   set /p SRC=请输入或拖入 prt/step 文件（可多个）或文件夹:
   call :one "%SRC%"
@@ -48,6 +52,16 @@ if "%~1"=="" goto summary
 call :one "%~1"
 shift
 goto argloop
+
+:queueargs
+if not exist "%QDIR%" mkdir "%QDIR%" >nul 2>&1
+set "UGII_BASE_DIR=%NX10DIR%"
+set "UGII_ROOT_DIR=%NX10DIR%\UGII"
+set "PATH=%NX10DIR%\UGII;%SystemRoot%\System32;%SystemRoot%"
+cd /d "%NX10DIR%\UGII"
+echo 队列转换中（所有文件在同一个窗口转，空闲自动关窗）...
+"%RJ10%" "%SCRIPT%" -args -queue "%QDIR%" >nul 2>&1
+goto summary
 
 :haveargs
 if not exist "%LISTFILE%" (

@@ -104,6 +104,7 @@ if ARGS and ARGS[0] == "-args":
 NAME_OPT = None
 OUTDIR_OPT = None
 LIST_OPT = None
+QUEUE_OPT = None
 # ★ 同名输出的处理策略（2026-10-28 新增）
 #   archive(默认)：旧文件移到 <目录>\_旧版本\<时间戳>\ → 工作目录只留最新一个同名 prt
 #   keep  (-keep)  ：旧文件留着，新文件用 名称_时分秒.prt（老行为）
@@ -154,6 +155,11 @@ while _i < len(ARGS):
     elif a == "-list" and _i + 1 < len(ARGS):
         # ★ 列表模式：源路径从文件读，绕开 cmd.exe 的 ANSI 命令行限制
         LIST_OPT = ARGS[_i + 1]
+        _i += 2
+    elif a == "-queue" and _i + 1 < len(ARGS):
+        # ★ 队列目录模式：持续消费目录里的 *.req（UTF-16 路径列表），
+        #   所有批次在同一进程/同一窗口里跑完，不反复弹新窗口
+        QUEUE_OPT = ARGS[_i + 1]
         _i += 2
     elif a in ("-keep", "-keepold"):
         OVERWRITE_MODE = "keep"
@@ -372,7 +378,7 @@ if CLEANUP_ONLY:
     sys.exit(0)
 
 
-if not SOURCES:
+if not SOURCES and not QUEUE_OPT:
     w("用法: run_journal.exe x_t_to_prt.py -args <文件|目录> [可多个源] [输出名|self] [输出目录]")
     fail("缺少输入参数")
 
@@ -1038,61 +1044,122 @@ def convert_one(src, out_name, out_dir, idx):
         return False
 
 
-# ---------------------------------------------------------------- 组装任务列表
-jobs = []   # (源文件, 默认输出目录)
-for SOURCE in SOURCES:
-    ext = os.path.splitext(SOURCE)[1].lower()
-    if os.path.isfile(SOURCE) and ext in (".x_t", ".step", ".stp"):
-        jobs.append((SOURCE, os.path.dirname(SOURCE)))
-    elif os.path.isdir(SOURCE):
-        found = find_3d(SOURCE)
-        if not found:
-            w("!! 目录里没有 .x_t/.step/.stp: %s" % SOURCE)
-            continue
-        w("目录 %s 递归找到 %d 个 3D 文件：" % (SOURCE, len(found)))
-        for f in found[:15]:
-            w("   %s  %s" % (time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(f))), f))
-        if len(found) > 15:
-            w("   ...（其余 %d 个略）" % (len(found) - 15))
-        for f in found:
-            jobs.append((f, os.path.dirname(f)))
-    else:
-        w("!! 跳过（不是 3D 文件或路径不存在）: %s" % SOURCE)
-
-if not jobs:
-    fail("没有可转换的输入")
-
-batch = len(jobs) > 1
+# ---------------------------------------------------------------- 组装与执行
 SELF_WORDS = ("self", "本名", "文件名", "filename", "-self")
 self_mode = NAME.strip().lower() in SELF_WORDS
-w("待转换 %d 个 | 命名模式: %s"
-  % (len(jobs), "文件本名" if (self_mode or batch) else "模号(目录名)"))
 
-# ---------------------------------------------------------------- 批量执行
-ok_cnt = 0
-fail_cnt = 0
-for i, (src, sdir) in enumerate(jobs, 1):
-    base = os.path.splitext(os.path.basename(src))[0]
-    out_dir = OUTDIR_ARG if OUTDIR_ARG else sdir
-    if OUTDIR_ARG and not os.path.isdir(out_dir):
-        os.makedirs(out_dir)
 
-    # 命名三规则：self → 本名；指定名 → 单文件直用/批量做前缀；省略 → 批量=本名、单文件=模号
-    if self_mode:
-        nm = base
-    elif NAME:
-        nm = NAME if not batch else "%s_%s" % (NAME, base)
-    else:
-        nm = base if batch else guess_name(sdir)
+def collect_jobs(src_list):
+    """把源文件/目录路径列表展开成 [(文件, 默认输出目录)]"""
+    out_jobs = []
+    for SOURCE in src_list:
+        ext = os.path.splitext(SOURCE)[1].lower()
+        if os.path.isfile(SOURCE) and ext in (".x_t", ".step", ".stp"):
+            out_jobs.append((SOURCE, os.path.dirname(SOURCE)))
+        elif os.path.isdir(SOURCE):
+            found = find_3d(SOURCE)
+            if not found:
+                w("!! 目录里没有 .x_t/.step/.stp: %s" % SOURCE)
+                continue
+            w("目录 %s 递归找到 %d 个 3D 文件：" % (SOURCE, len(found)))
+            for f in found[:15]:
+                w("   %s  %s" % (time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(f))), f))
+            if len(found) > 15:
+                w("   ...（其余 %d 个略）" % (len(found) - 15))
+            for f in found:
+                out_jobs.append((f, os.path.dirname(f)))
+        else:
+            w("!! 跳过（不是 3D 文件或路径不存在）: %s" % SOURCE)
+    return out_jobs
 
-    w("---- [%d/%d] %s → %s.prt" % (i, len(jobs), os.path.basename(src), nm))
-    if convert_one(src, nm, out_dir, i):
-        ok_cnt += 1
-    else:
-        fail_cnt += 1
 
-w("==== 汇总: 成功 %d / 失败 %d / 共 %d | 总耗时 %.0fs ===="
-  % (ok_cnt, fail_cnt, len(jobs), time.time() - t0))
-w("DONE" if ok_cnt else "DONE(FAIL)")
-if ok_cnt == 0:
-    sys.exit(1)
+def run_batch(jobs, label=""):
+    """转一批任务；只写批次小结（绝不含 DONE 字样），由最外层统一写 DONE"""
+    batch = len(jobs) > 1
+    w("待转换 %d 个%s | 命名模式: %s"
+      % (len(jobs), ("（" + label + "）") if label else "",
+         "文件本名" if (self_mode or batch) else "模号(目录名)"))
+    ok_cnt = 0
+    fail_cnt = 0
+    for i, (src, sdir) in enumerate(jobs, 1):
+        base = os.path.splitext(os.path.basename(src))[0]
+        out_dir = OUTDIR_ARG if OUTDIR_ARG else sdir
+        if OUTDIR_ARG and not os.path.isdir(out_dir):
+            os.makedirs(out_dir)
+
+        if self_mode:
+            nm = base
+        elif NAME:
+            nm = NAME if not batch else "%s_%s" % (NAME, base)
+        else:
+            nm = base if batch else guess_name(sdir)
+
+        w("---- [%d/%d] %s → %s.prt" % (i, len(jobs), os.path.basename(src), nm))
+        if convert_one(src, nm, out_dir, i):
+            ok_cnt += 1
+        else:
+            fail_cnt += 1
+    w("==== 批次小结: 成功 %d / 失败 %d / 共 %d ====" % (ok_cnt, fail_cnt, len(jobs)))
+    return ok_cnt, fail_cnt
+
+
+def drain_req_dir(qdir):
+    """读取并删除目录下所有 *.req（UTF-16 文本，每行一个路径），去重合并"""
+    import glob
+    paths = []
+    for rp in sorted(glob.glob(os.path.join(qdir, "*.req"))):
+        for p in read_path_list(rp):
+            if p not in paths:
+                paths.append(p)
+        try:
+            os.remove(rp)
+        except Exception:
+            pass
+    return paths
+
+
+if QUEUE_OPT:
+    # ★ 单窗口队列模式：本进程一直在同一个 bat 窗口里循环消费 *.req，
+    #   新右键触发只会往目录丢 .req，不会再弹第二个黑窗口。
+    if not os.path.isdir(QUEUE_OPT):
+        try:
+            os.makedirs(QUEUE_OPT)
+        except Exception:
+            pass
+    w("队列模式启动: %s（空闲约 6 秒自动收尾关闭）" % QUEUE_OPT)
+    total_ok = 0
+    total_fail = 0
+    batch_no = 0
+    idle_ticks = 0
+    t_q0 = time.time()
+    while True:
+        paths = drain_req_dir(QUEUE_OPT)
+        qjobs = collect_jobs(paths) if paths else []
+        if qjobs:
+            batch_no += 1
+            idle_ticks = 0
+            okc, flc = run_batch(qjobs, "队列第%d批" % batch_no)
+            total_ok += okc
+            total_fail += flc
+        else:
+            idle_ticks += 1
+            if idle_ticks == 1:
+                w("· 已转完当前文件，等待追加任务（6 秒内无新文件自动关窗）...")
+            if idle_ticks >= 4:
+                break
+        time.sleep(1.5)
+    w("==== 队列汇总: 成功 %d / 失败 %d | 总耗时 %.0fs ===="
+      % (total_ok, total_fail, time.time() - t_q0))
+    w("DONE" if total_ok else "DONE(FAIL)")
+    if not total_ok:
+        sys.exit(1)
+else:
+    jobs = collect_jobs(SOURCES)
+    if not jobs:
+        fail("没有可转换的输入")
+    ok_cnt, fail_cnt = run_batch(jobs)
+    w("==== 汇总: 成功 %d / 失败 %d / 共 %d | 总耗时 %.0fs ===="
+      % (ok_cnt, fail_cnt, len(jobs), time.time() - t0))
+    w("DONE" if ok_cnt else "DONE(FAIL)")
+    if ok_cnt == 0:
+        sys.exit(1)

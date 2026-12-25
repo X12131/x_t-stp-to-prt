@@ -26,6 +26,10 @@ if /i "%~1"=="-list" (
   set "PASSARGS=-list "%~2" %3 %4 %5 %6 %7 %8 %9"
   goto haveargs
 )
+if /i "%~1"=="-queue" (
+  set "PASSARGS=-queue "%~2" %3 %4 %5 %6 %7 %8 %9"
+  goto haveargs
+)
 if "%~1"=="" set /p SRC=请输入要转换的 x_t/step 文件（可多个）或模型目录:
 if not defined SRC set "SRC=%~1"
 if defined SRC set SRC=%SRC:"=%
@@ -150,7 +154,7 @@ echo 转换中，下面是实时进度（结束会自动显示汇总）...
 echo.
 set "RJ_EXE=%RJDIR%\run_journal.exe"
 set "RJ_ARGS="%SCRIPT%" -args %PASSARGS%"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $p = Start-Process -FilePath $env:RJ_EXE -ArgumentList $env:RJ_ARGS -PassThru; if ($p) { $p.Id | Out-File -FilePath $env:PIDF -Encoding ascii } } catch { }" >nul 2>&1
+powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $p = Start-Process -FilePath $env:RJ_EXE -ArgumentList $env:RJ_ARGS -WindowStyle Hidden -PassThru; if ($p) { $p.Id | Out-File -FilePath $env:PIDF -Encoding ascii } } catch { }" >nul 2>&1
 if exist "%PIDF%" set /p MYPID=<"%PIDF%"
 if not defined MYPID start "" /b run_journal.exe "%SCRIPT%" -args %PASSARGS%
 
